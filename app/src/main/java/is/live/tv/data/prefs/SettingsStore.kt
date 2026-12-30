@@ -131,6 +131,38 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_IPTV_ORG_REGION, "in") ?: "in"
         set(value) = prefs.edit().putString(KEY_IPTV_ORG_REGION, value.trim().lowercase().ifBlank { "in" }).apply()
 
+    var penguEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SRC_PENGU_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_SRC_PENGU_ENABLED, value).apply()
+
+    var penguManifestUrl: String
+        get() = prefs.getString(KEY_PENGU_MANIFEST_URL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_PENGU_MANIFEST_URL, value.trim()).apply()
+
+    var penguInclude24x7: Boolean
+        get() = prefs.getBoolean(KEY_PENGU_INCLUDE_24X7, false)
+        set(value) = prefs.edit().putBoolean(KEY_PENGU_INCLUDE_24X7, value).apply()
+
+    var penguHideUnavailable: Boolean
+        get() = prefs.getBoolean(KEY_PENGU_HIDE_UNAVAILABLE, false)
+        set(value) = prefs.edit().putBoolean(KEY_PENGU_HIDE_UNAVAILABLE, value).apply()
+
+    var cncJioEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SRC_CNC_JIO_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_SRC_CNC_JIO_ENABLED, value).apply()
+
+    var clownIptvEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SRC_CLOWN_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_SRC_CLOWN_ENABLED, value).apply()
+
+    var clownIptvHideUnavailable: Boolean
+        get() = prefs.getBoolean(KEY_CLOWN_HIDE_UNAVAILABLE, false)
+        set(value) = prefs.edit().putBoolean(KEY_CLOWN_HIDE_UNAVAILABLE, value).apply()
+
+    var clownIptvGenre: String
+        get() = prefs.getString(KEY_CLOWN_GENRE, "India")?.trim().takeUnless { it.isNullOrEmpty() } ?: "India"
+        set(value) = prefs.edit().putString(KEY_CLOWN_GENRE, value.trim().ifBlank { "India" }).apply()
+
     var liveEdgeOffset: LiveEdgeOffset
         get() = LiveEdgeOffset.fromName(prefs.getString(KEY_LIVE_EDGE_OFFSET, null))
         set(value) = prefs.edit().putString(KEY_LIVE_EDGE_OFFSET, value.name).apply()
@@ -195,8 +227,23 @@ class SettingsStore(context: Context) {
         }
 
     var visibleBannerButtons: Set<String>
-        get() = prefs.getStringSet(KEY_VISIBLE_BANNER_BUTTONS, null)?.toSet() ?: DEFAULT_BANNER_BUTTONS
-        set(value) = prefs.edit().putStringSet(KEY_VISIBLE_BANNER_BUTTONS, value.toSet()).apply()
+        get() {
+            val saved = prefs.getStringSet(KEY_VISIBLE_BANNER_BUTTONS, null)?.toSet()
+                ?: return DEFAULT_BANNER_BUTTONS
+            if (!prefs.getBoolean(KEY_BANNER_PREV_NEXT_MIGRATED, false)) {
+                val migrated = saved + setOf("prev", "next")
+                prefs.edit()
+                    .putStringSet(KEY_VISIBLE_BANNER_BUTTONS, migrated)
+                    .putBoolean(KEY_BANNER_PREV_NEXT_MIGRATED, true)
+                    .apply()
+                return migrated
+            }
+            return saved
+        }
+        set(value) = prefs.edit()
+            .putStringSet(KEY_VISIBLE_BANNER_BUTTONS, value.toSet())
+            .putBoolean(KEY_BANNER_PREV_NEXT_MIGRATED, true)
+            .apply()
 
     var bannerButtonOrder: List<String>
         get() {
@@ -210,7 +257,14 @@ class SettingsStore(context: Context) {
                     }
                 }
                 val validKeys = DEFAULT_BANNER_BUTTON_ORDER.toSet()
-                val kept = parsed.filter { it in validKeys }.distinct()
+                val kept = parsed.filter { it in validKeys }.distinct().toMutableList()
+                // Insert missing prev/next right after guide so upgrades preserve the existing bar layout
+                if ("prev" !in kept || "next" !in kept) {
+                    val guideIdx = kept.indexOf("guide")
+                    var insertAt = if (guideIdx >= 0) guideIdx + 1 else 0
+                    if ("prev" !in kept) kept.add(insertAt++, "prev")
+                    if ("next" !in kept) kept.add(insertAt, "next")
+                }
                 kept + DEFAULT_BANNER_BUTTON_ORDER.filterNot { it in kept }
             } catch (_: Exception) {
                 DEFAULT_BANNER_BUTTON_ORDER
@@ -512,6 +566,215 @@ class SettingsStore(context: Context) {
         manifestUrls = listOf(decodeDefaultManifestUrl())
     }
 
+    data class BackupImportSummary(
+        val settingsCount: Int,
+        val favouritesCount: Int,
+        val playlistsCount: Int
+    )
+
+    /**
+     * Serializes user favourites, channel/guide preferences, source settings, and custom playlists
+     * to JSON for backup & restore. Intentionally excludes device-local JioTV auth tokens.
+     */
+    fun exportBackupJson(pretty: Boolean = true): String {
+        val root = JSONObject().apply {
+            put("app", "LiveTV")
+            put("version", 1)
+            put("exportedAtMs", System.currentTimeMillis())
+
+            put("favourites", JSONArray(favourites.sorted()))
+            put("recentlyViewed", JSONArray(recentlyViewed))
+            put("excludedLanguages", JSONArray(excludedLanguages.sorted()))
+            put("hiddenCategories", JSONArray(hiddenCategories.sorted()))
+            put("categoryOrder", JSONArray(categoryOrder))
+            put("noLanguageFilterMode", noLanguageFilterMode)
+            put("channelNumbering", channelNumbering.name)
+            put("bannerTimeoutSeconds", bannerTimeoutSeconds)
+            put("accentColorHex", accentColorHex)
+            put("bgOpacityPercent", bgOpacityPercent)
+            put("visibleBannerButtons", JSONArray(visibleBannerButtons.sorted()))
+            put("bannerButtonOrder", JSONArray(bannerButtonOrder))
+            put("overlayBlurRadius", overlayBlurRadius)
+
+            put("captionsEnabledByDefault", captionsEnabledByDefault)
+            put("subtitleSize", subtitleSize.name)
+            put("subtitleColor", subtitleColor.name)
+            put("subtitleBgStyle", subtitleBgStyle.name)
+            put("subtitleEdgeStyle", subtitleEdgeStyle.name)
+
+            put("defaultQualityHeight", defaultQualityHeight)
+            put("preferredAudioLang", preferredAudioLang)
+            put("bufferPreset", bufferPreset.name)
+            put("streamPreference", streamPreference.name)
+            put("aspectMode", aspectMode.name)
+            put("resumeFromLive", resumeFromLive)
+            put("liveEdgeOffset", liveEdgeOffset.name)
+            put("useTextureView", useTextureView)
+            put("refreshInterval", refreshInterval.name)
+
+            put("jioTvEnabled", jioTvEnabled)
+            put("cncVerseEnabled", cncVerseEnabled)
+            put("cncJioEnabled", cncJioEnabled)
+            put("cncHideUnavailable", cncHideUnavailable)
+            put("clownIptvEnabled", clownIptvEnabled)
+            put("clownIptvHideUnavailable", clownIptvHideUnavailable)
+            put("clownIptvGenre", clownIptvGenre)
+            put("zeeRepoEnabled", zeeRepoEnabled)
+            put("hideNotInPlan", hideNotInPlan)
+            put("samsungTvEnabled", samsungTvEnabled)
+            put("samsungRegion", samsungRegion)
+            put("xiaomiTvEnabled", xiaomiTvEnabled)
+            put("xiaomiRegion", xiaomiRegion)
+            put("tclTvEnabled", tclTvEnabled)
+            put("tclRegion", tclRegion)
+            put("publicIptvEnabled", publicIptvEnabled)
+            put("publicIptvRegion", publicIptvRegion)
+            put("penguEnabled", penguEnabled)
+            put("penguManifestUrl", penguManifestUrl)
+            put("penguInclude24x7", penguInclude24x7)
+            put("penguHideUnavailable", penguHideUnavailable)
+            put("sourceOrder", JSONArray(sourceOrder))
+            put("manifestUrls", JSONArray(manifestUrls))
+
+            val plArr = JSONArray()
+            customPlaylists.forEach { p ->
+                plArr.put(JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("url", p.url)
+                    put("enabled", p.enabled)
+                    put("block", p.block)
+                })
+            }
+            put("customPlaylists", plArr)
+
+            prefs.getString(KEY_PREFERRED_SOURCES, null)?.let { raw ->
+                runCatching { put("preferredSources", JSONObject(raw)) }
+            }
+            prefs.getString(KEY_CHANNEL_AUDIO_PREFS, null)?.let { raw ->
+                runCatching { put("channelAudioPrefs", JSONObject(raw)) }
+            }
+        }
+        return if (pretty) root.toString(2) else root.toString()
+    }
+
+    fun importBackupJson(rawJson: String): Result<BackupImportSummary> = runCatching {
+        val root = JSONObject(rawJson.trim())
+        var count = 0
+        var favCount = 0
+        var plCount = 0
+
+        fun readStringSet(key: String): Set<String>? {
+            val arr = root.optJSONArray(key) ?: return null
+            return buildSet(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) add(s)
+                }
+            }
+        }
+
+        fun readStringList(key: String): List<String>? {
+            val arr = root.optJSONArray(key) ?: return null
+            return buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) add(s)
+                }
+            }
+        }
+
+        readStringSet("favourites")?.let { favourites = it; favCount = it.size; count++ }
+        readStringList("recentlyViewed")?.let { recentlyViewed = it; count++ }
+        readStringSet("excludedLanguages")?.let { excludedLanguages = it; count++ }
+        readStringSet("hiddenCategories")?.let { hiddenCategories = it; count++ }
+        readStringList("categoryOrder")?.let { categoryOrder = it; count++ }
+        if (root.has("noLanguageFilterMode")) { noLanguageFilterMode = root.optBoolean("noLanguageFilterMode"); count++ }
+        if (root.has("channelNumbering")) { channelNumbering = ChannelNumbering.fromName(root.optString("channelNumbering")); count++ }
+        if (root.has("bannerTimeoutSeconds")) { bannerTimeoutSeconds = root.optInt("bannerTimeoutSeconds", 8).coerceIn(0, 60); count++ }
+        if (root.has("accentColorHex")) { accentColorHex = root.optString("accentColorHex", "#0A84FF").ifBlank { "#0A84FF" }; count++ }
+        if (root.has("bgOpacityPercent")) { bgOpacityPercent = root.optInt("bgOpacityPercent", 90).coerceIn(40, 100); count++ }
+        readStringSet("visibleBannerButtons")?.let { visibleBannerButtons = it; count++ }
+        readStringList("bannerButtonOrder")?.let { bannerButtonOrder = it; count++ }
+        if (root.has("overlayBlurRadius")) { overlayBlurRadius = root.optInt("overlayBlurRadius", 0); count++ }
+
+        if (root.has("captionsEnabledByDefault")) { captionsEnabledByDefault = root.optBoolean("captionsEnabledByDefault"); count++ }
+        if (root.has("subtitleSize")) { subtitleSize = SubtitleSize.fromName(root.optString("subtitleSize")); count++ }
+        if (root.has("subtitleColor")) { subtitleColor = SubtitleColor.fromName(root.optString("subtitleColor")); count++ }
+        if (root.has("subtitleBgStyle")) { subtitleBgStyle = SubtitleBgStyle.fromName(root.optString("subtitleBgStyle")); count++ }
+        if (root.has("subtitleEdgeStyle")) { subtitleEdgeStyle = SubtitleEdgeStyle.fromName(root.optString("subtitleEdgeStyle")); count++ }
+
+        if (root.has("defaultQualityHeight")) { defaultQualityHeight = root.optInt("defaultQualityHeight", 0); count++ }
+        if (root.has("preferredAudioLang")) { preferredAudioLang = root.optString("preferredAudioLang", ""); count++ }
+        if (root.has("bufferPreset")) { bufferPreset = BufferPreset.fromName(root.optString("bufferPreset")); count++ }
+        if (root.has("streamPreference")) { streamPreference = StreamPreference.fromName(root.optString("streamPreference")); count++ }
+        if (root.has("aspectMode")) { aspectMode = AspectMode.fromName(root.optString("aspectMode")); count++ }
+        if (root.has("resumeFromLive")) { resumeFromLive = root.optBoolean("resumeFromLive", true); count++ }
+        if (root.has("liveEdgeOffset")) { liveEdgeOffset = LiveEdgeOffset.fromName(root.optString("liveEdgeOffset")); count++ }
+        if (root.has("useTextureView")) { useTextureView = root.optBoolean("useTextureView", false); count++ }
+        if (root.has("refreshInterval")) { refreshInterval = RefreshInterval.fromName(root.optString("refreshInterval")); count++ }
+
+        if (root.has("jioTvEnabled")) { jioTvEnabled = root.optBoolean("jioTvEnabled", true); count++ }
+        if (root.has("cncVerseEnabled")) { cncVerseEnabled = root.optBoolean("cncVerseEnabled", true); count++ }
+        if (root.has("cncJioEnabled")) { cncJioEnabled = root.optBoolean("cncJioEnabled", true); count++ }
+        if (root.has("cncHideUnavailable")) { cncHideUnavailable = root.optBoolean("cncHideUnavailable", false); count++ }
+        if (root.has("clownIptvEnabled")) { clownIptvEnabled = root.optBoolean("clownIptvEnabled", true); count++ }
+        if (root.has("clownIptvHideUnavailable")) { clownIptvHideUnavailable = root.optBoolean("clownIptvHideUnavailable", false); count++ }
+        if (root.has("clownIptvGenre")) { clownIptvGenre = root.optString("clownIptvGenre", "India"); count++ }
+        if (root.has("zeeRepoEnabled")) { zeeRepoEnabled = root.optBoolean("zeeRepoEnabled", true); count++ }
+        if (root.has("hideNotInPlan")) { hideNotInPlan = root.optBoolean("hideNotInPlan", false); count++ }
+        if (root.has("samsungTvEnabled")) { samsungTvEnabled = root.optBoolean("samsungTvEnabled", false); count++ }
+        if (root.has("samsungRegion")) { samsungRegion = root.optString("samsungRegion", "in"); count++ }
+        if (root.has("xiaomiTvEnabled")) { xiaomiTvEnabled = root.optBoolean("xiaomiTvEnabled", false); count++ }
+        if (root.has("xiaomiRegion")) { xiaomiRegion = root.optString("xiaomiRegion", "all"); count++ }
+        if (root.has("tclTvEnabled")) { tclTvEnabled = root.optBoolean("tclTvEnabled", false); count++ }
+        if (root.has("tclRegion")) { tclRegion = root.optString("tclRegion", "all"); count++ }
+        if (root.has("publicIptvEnabled")) { publicIptvEnabled = root.optBoolean("publicIptvEnabled", false); count++ }
+        if (root.has("publicIptvRegion")) { publicIptvRegion = root.optString("publicIptvRegion", "in"); count++ }
+        if (root.has("penguEnabled")) { penguEnabled = root.optBoolean("penguEnabled", false); count++ }
+        if (root.has("penguManifestUrl")) { penguManifestUrl = root.optString("penguManifestUrl", ""); count++ }
+        if (root.has("penguInclude24x7")) { penguInclude24x7 = root.optBoolean("penguInclude24x7", false); count++ }
+        if (root.has("penguHideUnavailable")) { penguHideUnavailable = root.optBoolean("penguHideUnavailable", false); count++ }
+        readStringList("sourceOrder")?.let { sourceOrder = it; count++ }
+        readStringList("manifestUrls")?.let { if (it.isNotEmpty()) { manifestUrls = it; count++ } }
+
+        root.optJSONArray("customPlaylists")?.let { arr ->
+            val parsed = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim()
+                    val url = o.optString("url", "").trim()
+                    if (id.isNotEmpty() && url.isNotEmpty()) {
+                        add(
+                            PlaylistConfig(
+                                id = id,
+                                name = o.optString("name", "Playlist").ifBlank { "Playlist" },
+                                url = url,
+                                enabled = o.optBoolean("enabled", true),
+                                block = o.optInt("block", i).coerceIn(0, 9)
+                            )
+                        )
+                    }
+                }
+            }
+            customPlaylists = parsed
+            plCount = parsed.size
+            count++
+        }
+
+        root.optJSONObject("preferredSources")?.let {
+            prefs.edit().putString(KEY_PREFERRED_SOURCES, it.toString()).apply()
+            count++
+        }
+        root.optJSONObject("channelAudioPrefs")?.let {
+            prefs.edit().putString(KEY_CHANNEL_AUDIO_PREFS, it.toString()).apply()
+            count++
+        }
+
+        if (count == 0) error("No valid LiveTV settings found in backup file.")
+        BackupImportSummary(count, favCount, plCount)
+    }
+
     companion object {
         private const val DEFAULT_MANIFEST_B64 =
             "aHR0cHM6Ly9jbmN2ZXJzZS5kcGRucy5vcmcvdS9wX2Y3YjhiZDk3MzUyenBwL21hbmlmZXN0Lmpzb24="
@@ -549,6 +812,14 @@ class SettingsStore(context: Context) {
         private const val KEY_TCL_REGION = "tcl_region"
         private const val KEY_SRC_IPTV_ORG_ENABLED = "src_iptv_org_enabled"
         private const val KEY_IPTV_ORG_REGION = "iptv_org_region"
+        private const val KEY_SRC_PENGU_ENABLED = "src_pengu_enabled"
+        private const val KEY_PENGU_MANIFEST_URL = "pengu_manifest_url"
+        private const val KEY_PENGU_INCLUDE_24X7 = "pengu_include_24x7"
+        private const val KEY_PENGU_HIDE_UNAVAILABLE = "pengu_hide_unavailable"
+        private const val KEY_SRC_CNC_JIO_ENABLED = "src_cnc_jio_enabled"
+        private const val KEY_SRC_CLOWN_ENABLED = "src_clown_enabled"
+        private const val KEY_CLOWN_HIDE_UNAVAILABLE = "clown_hide_unavailable"
+        private const val KEY_CLOWN_GENRE = "clown_genre"
         private const val KEY_LIVE_EDGE_OFFSET = "live_edge_offset"
         private const val KEY_CAPTIONS_ENABLED = "captions_enabled"
         private const val KEY_SUBTITLE_SIZE = "subtitle_size"
@@ -559,17 +830,20 @@ class SettingsStore(context: Context) {
         private const val KEY_CHANNEL_NUMBERING = "channel_numbering_mode"
         private const val KEY_CACHED_CATEGORIES = "cached_categories"
         private const val KEY_VISIBLE_BANNER_BUTTONS = "visible_banner_buttons"
+        private const val KEY_BANNER_PREV_NEXT_MIGRATED = "banner_prev_next_migrated"
         private const val KEY_BANNER_BUTTON_ORDER = "banner_button_order"
         // TV Guide is always visible; LIVE appears ONLY during catch-up replay.
         // Captions, Record, Info, Switch Source, Quality, and PiP start unticked by default.
-        val DEFAULT_BANNER_BUTTONS = setOf("audio", "numpad", "fav")
+        val DEFAULT_BANNER_BUTTONS = setOf("prev", "next", "audio", "numpad", "fav")
         val ALL_LANGUAGES = listOf(
             "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada",
             "Bengali", "Marathi", "Gujarati", "Punjabi", "Odia",
             "Bhojpuri", "Assamese", "Urdu", "Japanese", "Korean", "Others"
         )
-        val DEFAULT_BANNER_BUTTON_ORDER = listOf("guide", "audio", "captions", "numpad", "fav", "record", "info", "source", "quality", "pip")
+        val DEFAULT_BANNER_BUTTON_ORDER = listOf("guide", "prev", "next", "audio", "captions", "numpad", "fav", "record", "info", "source", "quality", "pip")
         val CUSTOMIZABLE_BANNER_BUTTONS = listOf(
+            "prev" to "Previous Channel (<)",
+            "next" to "Next Channel (>)",
             "audio" to "Audio Language",
             "captions" to "Captions / Subtitles (CC)",
             "numpad" to "Number Pad",
@@ -582,6 +856,8 @@ class SettingsStore(context: Context) {
         )
         val BANNER_BUTTON_LABELS = mapOf(
             "guide" to "TV Guide",
+            "prev" to "Previous Channel (<)",
+            "next" to "Next Channel (>)",
             "audio" to "Audio Language",
             "captions" to "Captions / Subtitles (CC)",
             "numpad" to "Number Pad",
@@ -611,6 +887,8 @@ class SettingsStore(context: Context) {
             "TCLPlus",
             "PublicIPTV",
             "Custom",
+            "PenguPlay",
+            "ClownIPTV",
             "CNCVerse"
         )
         val SOURCE_ORDER_LABELS = mapOf(
@@ -621,7 +899,9 @@ class SettingsStore(context: Context) {
             "TCLPlus" to "TCL Channel (Experimental)",
             "PublicIPTV" to "Public IPTV (iptv-org)",
             "Custom" to "Custom Playlists (M3U)",
-            "CNCVerse" to "CNCVerse Addon"
+            "PenguPlay" to "PenguPlay Addon",
+            "ClownIPTV" to "CNCVerse · ClownIPTV",
+            "CNCVerse" to "CNCVerse · JioTV+"
         )
         private const val KEY_HIDE_NOT_IN_PLAN = "hide_not_in_plan"
         private const val KEY_CUSTOM_PLAYLISTS = "custom_playlists"

@@ -61,6 +61,7 @@ import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannel
 import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.jio.JioTokenRefreshScheduler
+import `is`.live.tv.data.jio.PenguPlayRepository
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.TclChannelRepository
@@ -235,6 +236,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     @Volatile private var cncReachable: Boolean? = null
     @Volatile private var cncLastProbeMs: Long = 0L
     private val cncProbeInFlight = AtomicBoolean(false)
+    @Volatile private var clownReachable: Boolean? = null
+    @Volatile private var clownLastProbeMs: Long = 0L
+    private val clownProbeInFlight = AtomicBoolean(false)
+    @Volatile private var penguReachable: Boolean? = null
+    @Volatile private var penguLastProbeMs: Long = 0L
+    private val penguProbeInFlight = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clockFormat = SimpleDateFormat("EEE d MMM h:mm a", Locale.getDefault())
     private val epgTimeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
@@ -408,7 +415,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             initialBufferPreset = settings.bufferPreset,
             initialUseTextureView = settings.useTextureView,
             settingsStore = settings,
-            isCncAvailable = { !settings.cncHideUnavailable || cncReachable != false }
+            isCncAvailable = { !settings.cncHideUnavailable || cncReachable != false },
+            isClownAvailable = { !settings.clownIptvHideUnavailable || clownReachable != false },
+            isPenguAvailable = { !settings.penguHideUnavailable || penguReachable != false }
         )
         if (settings.isJioLoggedIn && settings.jioTvEnabled) {
             JioTokenRefreshScheduler.schedule(this)
@@ -595,6 +604,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
                 File(filesDir, "xiaomi_channels_cache.m3u").delete()
                 File(filesDir, "tclplus_channels_cache.m3u").delete()
+                File(filesDir, PenguPlayRepository.CACHE_FILE).delete()
                 CatalogRepository.clearLatestCncTokens()
                 XiaomiTvPlusRepository.clearEpgCache(filesDir)
                 xmltvPreloadScheduled = false
@@ -659,13 +669,52 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 cncReachable = null
                 cncLastProbeMs = 0L
                 reloadCatalogsQuick(forcePlaylistsNetwork = false)
-                if (settings.cncVerseEnabled && settings.cncHideUnavailable) {
+                if (settings.cncVerseEnabled && settings.cncJioEnabled && settings.cncHideUnavailable) {
                     bgExecutor.execute {
                         val cachedCnc = repository.loadCachedCatalogs()
                         scheduleCncHealthProbe(cachedCnc, force = true)
                     }
                 }
                 settingsOverlay.refreshValuesIfVisible()
+            },
+            onClownHideUnavailableChanged = {
+                clownReachable = null
+                clownLastProbeMs = 0L
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                if (settings.cncVerseEnabled && settings.clownIptvEnabled && settings.clownIptvHideUnavailable) {
+                    bgExecutor.execute {
+                        val cachedCnc = repository.loadCachedCatalogs()
+                        scheduleClownHealthProbe(cachedCnc, force = true)
+                    }
+                }
+                settingsOverlay.refreshValuesIfVisible()
+            },
+            onPenguHideUnavailableChanged = {
+                penguReachable = null
+                penguLastProbeMs = 0L
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                if (settings.penguEnabled && settings.penguManifestUrl.isNotBlank() && settings.penguHideUnavailable) {
+                    bgExecutor.execute {
+                        val cachedPengu = PenguPlayRepository.loadChannels(
+                            filesDir,
+                            settings.penguManifestUrl,
+                            include24x7Movies = settings.penguInclude24x7,
+                            forceNetwork = false,
+                            cacheOnly = true
+                        )
+                        schedulePenguHealthProbe(settings.penguManifestUrl, cachedPengu, force = true)
+                    }
+                }
+                settingsOverlay.refreshValuesIfVisible()
+            },
+            onExportBackup = { launchExportBackup() },
+            onImportBackup = { launchImportBackup() },
+            onBackupRestored = {
+                applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
+                applySubtitleStyle()
+                applyBannerButtonsVisibility()
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                showToast("Backup restored")
             }
         )
         settingsOverlay.attachHost(this)
@@ -737,14 +786,14 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             setUiState(UiState.FULLSCREEN)
         }
         applyBannerButtonsVisibility()
-        btnBannerPrevChannel.visibility = View.VISIBLE
-        btnBannerNextChannel.visibility = View.VISIBLE
     }
 
     private fun applyBannerButtonsVisibility() {
         val shown = settings.visibleBannerButtons
         val buttonMap = mapOf<String, View>(
             "guide" to btnBannerGuide,
+            "prev" to btnBannerPrevChannel,
+            "next" to btnBannerNextChannel,
             "audio" to btnBannerAudio,
             "captions" to btnBannerCaptions,
             "numpad" to btnBannerNumPad,
@@ -1566,6 +1615,100 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     }
                 }
             }
+        } else if (requestCode == REQ_EXPORT_BACKUP && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            bgExecutor.execute {
+                val ok = runCatching {
+                    val json = settings.exportBackupJson(pretty = true)
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Could not open output file")
+                }
+                mainHandler.post {
+                    if (ok.isSuccess) {
+                        showToast("Backup exported (${settings.favourites.size} favourites)")
+                    } else {
+                        showToast("Export failed: ${ok.exceptionOrNull()?.message ?: "unknown error"}")
+                    }
+                }
+            }
+        } else if (requestCode == REQ_IMPORT_BACKUP && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            bgExecutor.execute {
+                val res = runCatching {
+                    val text = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("Could not open backup file")
+                    settings.importBackupJson(text).getOrThrow()
+                }
+                mainHandler.post {
+                    res.onSuccess { summary ->
+                        applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
+                        applySubtitleStyle()
+                        applyBannerButtonsVisibility()
+                        reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                        settingsOverlay.refreshValuesIfVisible()
+                        showToast("Restored ${summary.settingsCount} settings & ${summary.favouritesCount} favourites")
+                    }.onFailure { err ->
+                        showToast("Import failed: ${err.message ?: "invalid backup"}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchExportBackup() {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        val filename = "livetv_backup_$stamp.json"
+        try {
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/json"
+                putExtra(Intent.EXTRA_TITLE, filename)
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_EXPORT_BACKUP)
+        } catch (_: ActivityNotFoundException) {
+            // Fallback for Android TV boxes without a SAF document picker
+            val dir = getExternalFilesDir(null) ?: filesDir
+            val outFile = File(dir, "livetv_backup.json")
+            runCatching {
+                outFile.writeText(settings.exportBackupJson(pretty = true), Charsets.UTF_8)
+            }.onSuccess {
+                showToast("Saved backup: ${outFile.absolutePath}")
+            }.onFailure { err ->
+                showToast("Export failed: ${err.message}")
+            }
+        }
+    }
+
+    private fun launchImportBackup() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain"))
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_IMPORT_BACKUP)
+        } catch (_: ActivityNotFoundException) {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            val file = File(dir, "livetv_backup.json")
+            if (!file.exists()) {
+                showToast("No file picker. Use 'Paste Backup JSON' or place livetv_backup.json in ${dir.absolutePath}")
+                return
+            }
+            runCatching {
+                settings.importBackupJson(file.readText(Charsets.UTF_8)).getOrThrow()
+            }.onSuccess { summary ->
+                applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
+                applySubtitleStyle()
+                applyBannerButtonsVisibility()
+                reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                settingsOverlay.refreshValuesIfVisible()
+                showToast("Restored ${summary.settingsCount} settings & ${summary.favouritesCount} favourites")
+            }.onFailure { err ->
+                showToast("Import failed: ${err.message}")
+            }
         }
     }
 
@@ -1577,10 +1720,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun mergedSnapshotFile(): File = File(filesDir, "merged_fast_cache_v2.bin")
 
-    private fun computeCatalogFingerprint(effectiveCncOn: Boolean): String {
+    private fun computeCatalogFingerprint(
+        effectiveCncJioOn: Boolean,
+        effectiveClownOn: Boolean,
+        effectivePenguOn: Boolean
+    ): String {
         val sb = StringBuilder(256)
-        sb.append("v=6")
-        sb.append("|cnc=").append(settings.cncVerseEnabled).append('/').append(effectiveCncOn)
+        sb.append("v=8")
+        sb.append("|cnc=").append(settings.cncVerseEnabled).append('/').append(effectiveCncJioOn)
+        sb.append("|clown=").append(settings.clownIptvEnabled).append('/').append(effectiveClownOn)
+            .append('/').append(settings.clownIptvGenre)
         sb.append("|jio=").append(settings.jioTvEnabled).append('/').append(settings.isJioLoggedIn)
             .append('/').append(settings.hideNotInPlan)
             .append('/').append(settings.notInPlanChannels.sorted().joinToString(",").hashCode())
@@ -1589,6 +1738,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         sb.append("|xia=").append(settings.xiaomiTvEnabled).append('/').append(settings.xiaomiRegion)
         sb.append("|tcl=").append(settings.tclTvEnabled).append('/').append(settings.tclRegion)
         sb.append("|iptv=").append(settings.publicIptvEnabled).append('/').append(settings.publicIptvRegion)
+        sb.append("|pengu=").append(settings.penguEnabled).append('/').append(effectivePenguOn)
+            .append('/').append(settings.penguInclude24x7)
+            .append('/').append(settings.penguManifestUrl.hashCode())
         val numMode = settings.channelNumbering
         sb.append("|num=").append(numMode.name)
         if (numMode == ChannelNumbering.TATA_PLAY) {
@@ -1634,11 +1786,15 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val tclRegion = settings.tclRegion
         val iptvOrgOn = settings.publicIptvEnabled
         val iptvOrgRegion = settings.publicIptvRegion
+        val penguOn = settings.penguEnabled && settings.penguManifestUrl.isNotBlank()
+        val penguUrl = settings.penguManifestUrl
+        val pengu24x7 = settings.penguInclude24x7
         val numbering = settings.channelNumbering
         val useStb = numbering == ChannelNumbering.JIO_STB
+        val useDefaultNum = numbering == ChannelNumbering.DEFAULT
         val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
         val numMapFile = stableNumberMapFile(numbering)
-        val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn
+        val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn || penguOn
         epgRepository.setEnabledSources(
             indianXmltv = indianXmltv,
             samsung = samsungOn,
@@ -1652,10 +1808,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             startXmltvPreload()
         }
         val hideUnavailableCnc = settings.cncHideUnavailable
-        val schemaReady = settings.catalogSchemaVersion >= 6
+        val hideUnavailableClown = settings.clownIptvHideUnavailable
+        val hideUnavailablePengu = settings.penguHideUnavailable
+        val cncJioOn = settings.cncVerseEnabled && settings.cncJioEnabled
+        val clownOn = settings.cncVerseEnabled && settings.clownIptvEnabled
+        val schemaReady = settings.catalogSchemaVersion >= 7
         bgExecutor.execute {
-            val effectiveCncOn = settings.cncVerseEnabled && (!hideUnavailableCnc || cncReachable != false)
-            val preFp = computeCatalogFingerprint(effectiveCncOn)
+            val effectiveCncOn = cncJioOn && (!hideUnavailableCnc || cncReachable != false)
+            val effectiveClownOn = clownOn && (!hideUnavailableClown || clownReachable != false)
+            val effectivePenguOn = penguOn && (!hideUnavailablePengu || penguReachable != false)
+            val preFp = computeCatalogFingerprint(effectiveCncOn, effectiveClownOn, effectivePenguOn)
             val snapChannels = if (schemaReady) {
                 repository.loadMergedSnapshot(mergedSnapshotFile(), preFp)
             } else {
@@ -1664,7 +1826,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             if (snapChannels != null) {
                 seedLiveCncTokensFromChannels(snapChannels)
                 val zeeNeedsFreshTokens = includeZee && !ZeeRepository.hasAnyFreshToken()
-                val hasExpiredCnc = settings.cncVerseEnabled &&
+                val hasExpiredCnc = cncJioOn &&
                     settings.manifestUrls.isNotEmpty() &&
                     snapChannels.any { StreamResolver.hasAnyExpiredDirectToken(it) }
                 val missingEnabledCache =
@@ -1672,10 +1834,20 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                         (xiaomiOn && snapChannels.none { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "XiaomiTV+" } }) ||
                         (tclOn && snapChannels.none { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "TCLPlus" } }) ||
                         (iptvOrgOn && snapChannels.none { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "PublicIPTV" } }) ||
+                        (effectivePenguOn && snapChannels.none { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "PenguPlay" } }) ||
+                        (effectiveClownOn && snapChannels.none { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "ClownIPTV" } }) ||
                         (playlists.any { it.enabled } && snapChannels.none { it.isCustomPlaylist || it.sources.any { s -> s.provider.startsWith("Playlist:") } })
-                if (settings.cncVerseEnabled && hideUnavailableCnc) {
+                if (cncJioOn && hideUnavailableCnc) {
                     val cncOnly = snapChannels.filter { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "CNCVerse" } }
-                    if (cncOnly.isNotEmpty()) scheduleCncHealthProbe(cncOnly, force = false)
+                    scheduleCncHealthProbe(cncOnly, force = false)
+                }
+                if (clownOn && hideUnavailableClown) {
+                    val clownOnly = snapChannels.filter { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "ClownIPTV" } }
+                    if (clownOnly.isNotEmpty()) scheduleClownHealthProbe(clownOnly, force = false)
+                }
+                if (penguOn && hideUnavailablePengu) {
+                    val penguOnly = snapChannels.filter { ch -> ch.sources.any { StreamResolver.sourceTier(it) == "PenguPlay" } }
+                    schedulePenguHealthProbe(penguUrl, penguOnly, force = false)
                 }
                 if (samsungOn) {
                     gridEpgExecutor.execute {
@@ -1720,7 +1892,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     val hasAnySource = (settings.cncVerseEnabled && settings.manifestUrls.isNotEmpty()) ||
                         (settings.jioTvEnabled && settings.isJioLoggedIn) ||
                         settings.zeeRepoEnabled ||
-                        samsungOn || xiaomiOn || tclOn || iptvOrgOn ||
+                        samsungOn || xiaomiOn || tclOn || iptvOrgOn || penguOn ||
                         settings.customPlaylists.any { it.enabled }
                     if (needsRefresh && hasAnySource) {
                         triggerManifestRefresh(showFeedback = false, forceAll = false)
@@ -1739,6 +1911,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             val xiaomiChannels: List<Channel>
             val tclChannels: List<Channel>
             val iptvOrgChannels: List<Channel>
+            val penguChannels: List<Channel>
             try {
                 val cncF = pool.submit(Callable {
                     if (settings.cncVerseEnabled) repository.loadCachedCatalogs() else emptyList()
@@ -1778,6 +1951,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                         PublicIptvRepository.loadChannels(filesDir, region = iptvOrgRegion, forceNetwork = false, cacheOnly = true)
                     } else emptyList()
                 })
+                val penguF = pool.submit(Callable {
+                    if (penguOn) {
+                        PenguPlayRepository.loadChannels(filesDir, penguUrl, include24x7Movies = pengu24x7, forceNetwork = false, cacheOnly = true)
+                    } else emptyList()
+                })
                 cachedCnc = cncF.get()
                 cachedJio = jioF.get()
                 customChannels = customF.get()
@@ -1785,12 +1963,19 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 xiaomiChannels = xiaomiF.get()
                 tclChannels = tclF.get()
                 iptvOrgChannels = iptvF.get()
+                penguChannels = penguF.get()
             } finally {
                 pool.shutdown()
             }
 
-            if (settings.cncVerseEnabled && hideUnavailableCnc && cachedCnc.isNotEmpty()) {
+            if (cncJioOn && hideUnavailableCnc && cachedCnc.isNotEmpty()) {
                 scheduleCncHealthProbe(cachedCnc, force = false)
+            }
+            if (clownOn && hideUnavailableClown && cachedCnc.isNotEmpty()) {
+                scheduleClownHealthProbe(cachedCnc, force = false)
+            }
+            if (penguOn && hideUnavailablePengu && penguChannels.isNotEmpty()) {
+                schedulePenguHealthProbe(penguUrl, penguChannels, force = false)
             }
             if (cachedCnc.isNotEmpty()) {
                 seedLiveCncTokensFromChannels(cachedCnc)
@@ -1808,6 +1993,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
             }
             val zeeNeedsFreshTokens = includeZee && !ZeeRepository.hasAnyFreshToken()
+            val activePenguChannels = if (effectivePenguOn) penguChannels else emptyList()
             val combined = ChannelCatalogMerger.merge(
                 cncChannels = cachedCnc,
                 jioChannels = cachedJio,
@@ -1815,28 +2001,31 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 notInPlanIds = settings.notInPlanChannels,
                 jioEnabled = settings.jioTvEnabled,
                 cncEnabled = effectiveCncOn,
+                clownEnabled = effectiveClownOn,
                 zeeEnabled = includeZee,
                 hideNotInPlan = settings.hideNotInPlan,
-                extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
+                extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + activePenguChannels + customChannels,
                 useStbNumbers = useStb,
                 numberMapFile = numMapFile,
-                tataPlayNumbers = tpMap
+                tataPlayNumbers = tpMap,
+                useDefaultNumbering = useDefaultNum
             )
             if (combined.isNotEmpty()) {
                 repository.saveMergedSnapshot(
                     mergedSnapshotFile(),
-                    computeCatalogFingerprint(effectiveCncOn),
+                    computeCatalogFingerprint(effectiveCncOn, effectiveClownOn, effectivePenguOn),
                     combined
                 )
             }
             val hasCache = combined.isNotEmpty()
-            val hasExpiredCnc = settings.cncVerseEnabled &&
+            val hasExpiredCnc = cncJioOn &&
                 settings.manifestUrls.isNotEmpty() &&
                 cachedCnc.any { StreamResolver.hasAnyExpiredDirectToken(it) }
             val missingEnabledCache = (samsungOn && samsungChannels.isEmpty()) ||
                 (xiaomiOn && xiaomiChannels.isEmpty()) ||
                 (tclOn && tclChannels.isEmpty()) ||
                 (iptvOrgOn && iptvOrgChannels.isEmpty()) ||
+                (penguOn && penguChannels.isEmpty()) ||
                 (playlists.any { it.enabled } && customChannels.isEmpty())
             mainHandler.post {
                 if (seq != sourceRefreshSeq.get()) return@post
@@ -1846,7 +2035,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                         runCatching { ZeeRepository.fetchLiveTokens(filesDir) }
                     }
                 }
-                val needsSchemaUpdate = settings.catalogSchemaVersion < 6
+                val needsSchemaUpdate = settings.catalogSchemaVersion < 7
                 val needsRefresh = needsSchemaUpdate || missingEnabledCache || CatalogRepository.shouldRefresh(
                     nowMs = System.currentTimeMillis(),
                     lastSyncMs = settings.lastSyncMs,
@@ -1856,7 +2045,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 val hasAnySource = (settings.cncVerseEnabled && settings.manifestUrls.isNotEmpty()) ||
                     (settings.jioTvEnabled && settings.isJioLoggedIn) ||
                     settings.zeeRepoEnabled ||
-                    samsungOn || xiaomiOn || tclOn || iptvOrgOn ||
+                    samsungOn || xiaomiOn || tclOn || iptvOrgOn || penguOn ||
                     settings.customPlaylists.any { it.enabled }
                 if (needsRefresh && hasAnySource) {
                     triggerManifestRefresh(showFeedback = !hasCache, forceAll = false)
@@ -1879,11 +2068,15 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val tclRegion = settings.tclRegion
         val iptvOrgOn = settings.publicIptvEnabled
         val iptvOrgRegion = settings.publicIptvRegion
+        val penguOn = settings.penguEnabled && settings.penguManifestUrl.isNotBlank()
+        val penguUrl = settings.penguManifestUrl
+        val pengu24x7 = settings.penguInclude24x7
         val numbering = settings.channelNumbering
         val useStb = numbering == ChannelNumbering.JIO_STB
+        val useDefaultNum = numbering == ChannelNumbering.DEFAULT
         val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
         val numMapFile = stableNumberMapFile(numbering)
-        val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn
+        val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn || penguOn
         epgRepository.setEnabledSources(
             indianXmltv = indianXmltv,
             samsung = samsungOn,
@@ -1893,6 +2086,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         )
         epgRepository.setXiaomiRegion(xiaomiRegion)
         val hideUnavailableCnc = settings.cncHideUnavailable
+        val hideUnavailableClown = settings.clownIptvHideUnavailable
+        val hideUnavailablePengu = settings.penguHideUnavailable
+        val cncJioOn = settings.cncVerseEnabled && settings.cncJioEnabled
+        val clownOn = settings.cncVerseEnabled && settings.clownIptvEnabled
         bgExecutor.execute {
             val pool = Executors.newFixedThreadPool(4)
             val cachedCnc: List<Channel>
@@ -1902,9 +2099,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             val xiaomiChannels: List<Channel>
             val tclChannels: List<Channel>
             val iptvOrgChannels: List<Channel>
+            val penguChannels: List<Channel>
             try {
                 val cncF = pool.submit(Callable {
-                    if (settings.cncVerseEnabled) repository.loadCachedCatalogs() else emptyList()
+                    if (cncJioOn || clownOn) repository.loadCachedCatalogs() else emptyList()
                 })
                 val jioF = pool.submit(Callable {
                     if (settings.jioTvEnabled || includeZee) {
@@ -1961,6 +2159,17 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                         )
                     } else emptyList()
                 })
+                val penguF = pool.submit(Callable {
+                    if (penguOn) {
+                        PenguPlayRepository.loadChannels(
+                            filesDir,
+                            penguUrl,
+                            include24x7Movies = pengu24x7,
+                            forceNetwork = false,
+                            cacheOnly = true
+                        )
+                    } else emptyList()
+                })
                 cachedCnc = cncF.get()
                 cachedJio = jioF.get()
                 customChannels = customF.get()
@@ -1968,13 +2177,23 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 xiaomiChannels = xiaomiF.get()
                 tclChannels = tclF.get()
                 iptvOrgChannels = iptvF.get()
+                penguChannels = penguF.get()
             } finally {
                 pool.shutdown()
             }
-            val effectiveCncOn = settings.cncVerseEnabled && (!hideUnavailableCnc || cncReachable != false)
-            if (settings.cncVerseEnabled && hideUnavailableCnc && cachedCnc.isNotEmpty()) {
+            val effectiveCncOn = cncJioOn && (!hideUnavailableCnc || cncReachable != false)
+            val effectiveClownOn = clownOn && (!hideUnavailableClown || clownReachable != false)
+            val effectivePenguOn = penguOn && (!hideUnavailablePengu || penguReachable != false)
+            if (cncJioOn && hideUnavailableCnc && cachedCnc.isNotEmpty()) {
                 scheduleCncHealthProbe(cachedCnc, force = false)
             }
+            if (clownOn && hideUnavailableClown && cachedCnc.isNotEmpty()) {
+                scheduleClownHealthProbe(cachedCnc, force = false)
+            }
+            if (penguOn && hideUnavailablePengu && penguChannels.isNotEmpty()) {
+                schedulePenguHealthProbe(penguUrl, penguChannels, force = false)
+            }
+            val activePenguChannels = if (effectivePenguOn) penguChannels else emptyList()
             val combined = ChannelCatalogMerger.merge(
                 cncChannels = cachedCnc,
                 jioChannels = cachedJio,
@@ -1982,17 +2201,19 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 notInPlanIds = settings.notInPlanChannels,
                 jioEnabled = settings.jioTvEnabled,
                 cncEnabled = effectiveCncOn,
+                clownEnabled = effectiveClownOn,
                 zeeEnabled = includeZee,
                 hideNotInPlan = settings.hideNotInPlan,
-                extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
+                extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + activePenguChannels + customChannels,
                 useStbNumbers = useStb,
                 numberMapFile = numMapFile,
-                tataPlayNumbers = tpMap
+                tataPlayNumbers = tpMap,
+                useDefaultNumbering = useDefaultNum
             )
             if (combined.isNotEmpty()) {
                 repository.saveMergedSnapshot(
                     mergedSnapshotFile(),
-                    computeCatalogFingerprint(effectiveCncOn),
+                    computeCatalogFingerprint(effectiveCncOn, effectiveClownOn, effectivePenguOn),
                     combined
                 )
             }
@@ -2030,14 +2251,18 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val tclRegion = settings.tclRegion
         val iptvOrgOn = settings.publicIptvEnabled
         val iptvOrgRegion = settings.publicIptvRegion
+        val penguOn = settings.penguEnabled && settings.penguManifestUrl.isNotBlank()
+        val penguUrl = settings.penguManifestUrl
+        val pengu24x7 = settings.penguInclude24x7
         val numbering = settings.channelNumbering
         val useStb = numbering == ChannelNumbering.JIO_STB
+        val useDefaultNum = numbering == ChannelNumbering.DEFAULT
         val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
         val numMapFile = stableNumberMapFile(numbering)
         val shouldRefreshCnc = cncOn && urls.isNotEmpty() && (
             forceAll || forceSource == "cnc" ||
                 !File(filesDir, "catalog_cache.json").exists() ||
-                settings.catalogSchemaVersion < 6 ||
+                settings.catalogSchemaVersion < 7 ||
                 CatalogRepository.shouldRefresh(
                     nowMs = System.currentTimeMillis(),
                     lastSyncMs = settings.lastSyncMs,
@@ -2045,13 +2270,17 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     hasCache = true
                 )
             )
+        val clownGenre = settings.clownIptvGenre
+        val cncJioOn = cncOn && settings.cncJioEnabled
+        val clownOn = cncOn && settings.clownIptvEnabled
         val forceJio = forceAll || forceSource == "jio"
         val forceSamsung = forceAll || forceSource == "samsung"
         val forceXiaomi = forceAll || forceSource == "xiaomi"
         val forceTcl = forceAll || forceSource == "tcl"
         val forceIptvOrg = forceAll || forceSource == "iptvorg"
+        val forcePengu = forceAll || forceSource == "pengu"
         val forceCustom = forceAll || forceSource == "custom"
-        val indianXmltv = jioOn || cncOn || zeeOn || iptvOrgOn
+        val indianXmltv = jioOn || cncOn || zeeOn || iptvOrgOn || penguOn
         epgRepository.setEnabledSources(
             indianXmltv = indianXmltv,
             samsung = samsungOn,
@@ -2061,11 +2290,14 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         )
         epgRepository.setXiaomiRegion(xiaomiRegion)
         val hideUnavailableCnc = settings.cncHideUnavailable
+        val hideUnavailableClown = settings.clownIptvHideUnavailable
+        val hideUnavailablePengu = settings.penguHideUnavailable
         bgExecutor.execute {
             val pool = Executors.newFixedThreadPool(4)
             try {
                 val cncFuture = pool.submit(Callable {
-                    if (shouldRefreshCnc) repository.refreshFromManifests(urls) else Result.success(repository.loadCachedCatalogs())
+                    if (shouldRefreshCnc) repository.refreshFromManifests(urls, clownGenre = clownGenre)
+                    else Result.success(repository.loadCachedCatalogs())
                 })
                 val jioFuture = pool.submit(Callable {
                     if (jioOn || zeeOn) {
@@ -2091,13 +2323,20 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 val iptvOrgFuture = pool.submit(Callable {
                     if (iptvOrgOn) PublicIptvRepository.loadChannels(filesDir, region = iptvOrgRegion, forceNetwork = forceIptvOrg) else emptyList()
                 })
+                val penguFuture = pool.submit(Callable {
+                    if (penguOn) PenguPlayRepository.loadChannels(filesDir, penguUrl, include24x7Movies = pengu24x7, forceNetwork = forcePengu) else emptyList()
+                })
 
                 val cncRes = cncFuture.get()
-                val cncChannels = if (cncOn) (cncRes.getOrNull() ?: repository.loadCachedCatalogs()) else emptyList()
-                if (cncOn && hideUnavailableCnc && cncChannels.isNotEmpty() && (forceAll || shouldRefreshCnc)) {
+                val cncChannels = if (cncJioOn || clownOn) (cncRes.getOrNull() ?: repository.loadCachedCatalogs()) else emptyList()
+                if (cncJioOn && hideUnavailableCnc && (forceAll || shouldRefreshCnc)) {
                     scheduleCncHealthProbe(cncChannels, force = forceAll)
                 }
-                val effectiveCncOn = cncOn && (!hideUnavailableCnc || cncReachable != false)
+                if (clownOn && hideUnavailableClown && (forceAll || shouldRefreshCnc)) {
+                    scheduleClownHealthProbe(cncChannels, force = forceAll)
+                }
+                val effectiveCncOn = cncJioOn && (!hideUnavailableCnc || cncReachable != false)
+                val effectiveClownOn = clownOn && (!hideUnavailableClown || clownReachable != false)
                 val jioRes = jioFuture.get()
                 val jioChannels = if (jioOn || zeeOn) {
                     jioRes.getOrNull() ?: JioApiClient.readChannelCache(filesDir, includeZee = zeeOn)
@@ -2107,6 +2346,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 val xiaomiChannels = xiaomiFuture.get()
                 val tclChannels = tclFuture.get()
                 val iptvOrgChannels = iptvOrgFuture.get()
+                val penguChannels = penguFuture.get()
+                if (penguOn && hideUnavailablePengu && (forceAll || forcePengu || penguReachable == null)) {
+                    schedulePenguHealthProbe(penguUrl, penguChannels, force = forceAll || forcePengu)
+                }
+                val effectivePenguOn = penguOn && (!hideUnavailablePengu || penguReachable != false)
+                val activePenguChannels = if (effectivePenguOn) penguChannels else emptyList()
 
                 val combined = ChannelCatalogMerger.merge(
                     cncChannels = cncChannels,
@@ -2115,17 +2360,19 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     notInPlanIds = notInPlan,
                     jioEnabled = jioOn,
                     cncEnabled = effectiveCncOn,
+                    clownEnabled = effectiveClownOn,
                     zeeEnabled = zeeOn,
                     hideNotInPlan = hideNip,
-                    extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + customChannels,
+                    extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + activePenguChannels + customChannels,
                     useStbNumbers = useStb,
                     numberMapFile = numMapFile,
-                    tataPlayNumbers = tpMap
+                    tataPlayNumbers = tpMap,
+                    useDefaultNumbering = useDefaultNum
                 )
                 if (combined.isNotEmpty()) {
                     repository.saveMergedSnapshot(
                         mergedSnapshotFile(),
-                        computeCatalogFingerprint(effectiveCncOn),
+                        computeCatalogFingerprint(effectiveCncOn, effectiveClownOn, effectivePenguOn),
                         combined
                     )
                 }
@@ -2138,7 +2385,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     if (forceAll || shouldRefreshCnc || settings.lastSyncMs == 0L) {
                         settings.lastSyncMs = System.currentTimeMillis()
                     }
-                    settings.catalogSchemaVersion = 6
+                    settings.catalogSchemaVersion = 7
                     applyLoadedChannels(combined, autoTuneIfIdle = currentChannel == null)
                     settingsOverlay.refreshValuesIfVisible()
                     if (combined.isNotEmpty()) {
@@ -2155,7 +2402,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun scheduleCncHealthProbe(cncChannels: List<Channel>, force: Boolean) {
-        if (!settings.cncVerseEnabled || !settings.cncHideUnavailable) return
+        if (!settings.cncVerseEnabled || !settings.cncJioEnabled || !settings.cncHideUnavailable) return
         val now = System.currentTimeMillis()
         val ttl = if (cncReachable == false) CNC_RETRY_TTL_MS else CNC_PROBE_TTL_MS
         if (!force && cncReachable != null && (now - cncLastProbeMs) < ttl) return
@@ -2164,7 +2411,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         gridEpgExecutor.execute {
             try {
                 val ok = StreamResolver.probeCncVerseReachable(cncChannels)
-                android.util.Log.i("CncProbe", "reachable=$ok prev=$prev channels=${cncChannels.size}")
+                android.util.Log.i("CncProbe", "jioTvPlus reachable=$ok prev=$prev channels=${cncChannels.size}")
                 cncReachable = ok
                 cncLastProbeMs = System.currentTimeMillis()
                 mainHandler.post {
@@ -2175,6 +2422,64 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
             } finally {
                 cncProbeInFlight.set(false)
+            }
+        }
+    }
+
+    private fun scheduleClownHealthProbe(cncChannels: List<Channel>, force: Boolean) {
+        if (!settings.cncVerseEnabled || !settings.clownIptvEnabled || !settings.clownIptvHideUnavailable) return
+        val now = System.currentTimeMillis()
+        val ttl = if (clownReachable == false) CNC_RETRY_TTL_MS else CNC_PROBE_TTL_MS
+        if (!force && clownReachable != null && (now - clownLastProbeMs) < ttl) return
+        if (!clownProbeInFlight.compareAndSet(false, true)) return
+        val prev = clownReachable
+        gridEpgExecutor.execute {
+            try {
+                val ok = StreamResolver.probeClownIptvReachable(cncChannels)
+                android.util.Log.i("CncProbe", "clownIptv reachable=$ok prev=$prev")
+                clownReachable = ok
+                clownLastProbeMs = System.currentTimeMillis()
+                mainHandler.post {
+                    settingsOverlay.refreshValuesIfVisible()
+                    if (prev != ok) {
+                        reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                    }
+                }
+            } finally {
+                clownProbeInFlight.set(false)
+            }
+        }
+    }
+
+    private fun schedulePenguHealthProbe(manifestOrToken: String, penguChannels: List<Channel>, force: Boolean) {
+        if (!settings.penguEnabled || manifestOrToken.isBlank() || !settings.penguHideUnavailable) return
+        val now = System.currentTimeMillis()
+        val ttl = if (penguReachable == false) CNC_RETRY_TTL_MS else CNC_PROBE_TTL_MS
+        if (!force && penguReachable != null && (now - penguLastProbeMs) < ttl) return
+        if (!penguProbeInFlight.compareAndSet(false, true)) return
+        val prev = penguReachable
+        val sampleIds = penguChannels.asSequence()
+            .flatMap { it.sources.asSequence() }
+            .filter { it.provider == PenguPlayRepository.PROVIDER_PENGU }
+            .map { it.jioChannelId.ifBlank { it.rawCncId } }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(3)
+            .toList()
+        gridEpgExecutor.execute {
+            try {
+                val ok = PenguPlayRepository.probeReachable(manifestOrToken, sampleIds)
+                android.util.Log.i("PenguProbe", "reachable=$ok prev=$prev samples=${sampleIds.size}")
+                penguReachable = ok
+                penguLastProbeMs = System.currentTimeMillis()
+                mainHandler.post {
+                    settingsOverlay.refreshValuesIfVisible()
+                    if (prev != ok) {
+                        reloadCatalogsQuick(forcePlaylistsNetwork = false)
+                    }
+                }
+            } finally {
+                penguProbeInFlight.set(false)
             }
         }
     }
@@ -2756,6 +3061,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 is PlaybackCandidate.BridgeProxyHls -> "HLS Proxy (Bridge)"
                 is PlaybackCandidate.JioAuthLazy -> "JioTV Live (dynamic)"
                 is PlaybackCandidate.ZeeAuthLazy -> "ZeeRepo (dynamic)"
+                is PlaybackCandidate.PenguAuthLazy -> "PenguPlay (dynamic)"
             }
             sb.appendLine("\n--- ACTIVE STREAM ---")
             sb.appendLine("Provider: ${activeCand.provider}")
@@ -3260,9 +3566,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         trackPickerMode = TrackPickerMode.SOURCE
         val activeIdx = playerManager.getActiveStreamSnapshot()?.candidate?.sourceIndex ?: -1
         val items = ch.sources.mapIndexed { idx, src ->
-            val lang = if (src.languageTag.isNotBlank()) " · ${src.languageTag}" else ""
-            val badge = if (idx == activeIdx) "Active" else if (src.jioChannelId.isNotBlank()) "ID ${src.jioChannelId}" else ""
-            SimplePillItem("s:$idx", "${idx + 1}. ${src.provider}$lang", badge)
+            val variant = if (src.sourceLabel.isNotBlank()) " · ${src.sourceLabel}" else ""
+            val lang = if (src.languageTag.isNotBlank() && !variant.contains(src.languageTag, ignoreCase = true)) {
+                " · ${src.languageTag}"
+            } else ""
+            val badge = if (idx == activeIdx) "Active" else if (src.jioChannelId.isNotBlank() && !src.jioChannelId.startsWith("pp-live:")) "ID ${src.jioChannelId}" else ""
+            SimplePillItem("s:$idx", "${idx + 1}. ${src.provider}$variant$lang", badge)
         }
         trackPickerItems = items
         trackPickerCursorIndex = activeIdx.coerceIn(0, (items.size - 1).coerceAtLeast(0))
@@ -4017,6 +4326,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private fun stableNumberMapFile(mode: ChannelNumbering): File = File(
         filesDir,
         when (mode) {
+            ChannelNumbering.DEFAULT -> "stable_channel_numbers_default.json"
             ChannelNumbering.JIO_ID -> "stable_channel_numbers.json"
             ChannelNumbering.JIO_STB -> "stable_channel_numbers_stb.json"
             ChannelNumbering.TATA_PLAY -> "stable_channel_numbers_tataplay.json"
@@ -4088,9 +4398,19 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             if (settings.jioTvEnabled && settings.isJioLoggedIn) "JioTV" else null,
             if (settings.zeeRepoEnabled) "ZeeRepo" else null,
             when {
-                !settings.cncVerseEnabled -> null
-                settings.cncHideUnavailable && cncReachable == false -> "CNCVerse (hidden)"
-                else -> "CNCVerse"
+                !settings.cncVerseEnabled || !settings.cncJioEnabled -> null
+                settings.cncHideUnavailable && cncReachable == false -> "JioTV+ (hidden)"
+                else -> "JioTV+"
+            },
+            when {
+                !settings.cncVerseEnabled || !settings.clownIptvEnabled -> null
+                settings.clownIptvHideUnavailable && clownReachable == false -> "ClownIPTV (hidden)"
+                else -> "ClownIPTV"
+            },
+            when {
+                !settings.penguEnabled || settings.penguManifestUrl.isBlank() -> null
+                settings.penguHideUnavailable && penguReachable == false -> "PenguPlay (hidden)"
+                else -> "PenguPlay"
             },
             if (settings.samsungTvEnabled) "Samsung TV+" else null,
             if (settings.xiaomiTvEnabled) "Xiaomi TV+" else null,
@@ -4106,6 +4426,22 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         cncProbeInFlight.get() -> "Checking..."
         cncReachable == true -> "On · Online"
         cncReachable == false -> "On · Hidden"
+        else -> "On · Checking..."
+    }
+
+    override fun getClownProbeStatus(): String = when {
+        !settings.clownIptvHideUnavailable -> "Off"
+        clownProbeInFlight.get() -> "Checking..."
+        clownReachable == true -> "On · Online"
+        clownReachable == false -> "On · Hidden"
+        else -> "On · Checking..."
+    }
+
+    override fun getPenguProbeStatus(): String = when {
+        !settings.penguHideUnavailable -> "Off"
+        penguProbeInFlight.get() -> "Checking..."
+        penguReachable == true -> "On · Online"
+        penguReachable == false -> "On · Hidden"
         else -> "On · Checking..."
     }
 
@@ -4144,6 +4480,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     companion object {
         private const val REQ_VOICE_SEARCH = 2001
         private const val REQ_STORAGE_PERM = 2002
+        private const val REQ_EXPORT_BACKUP = 2003
+        private const val REQ_IMPORT_BACKUP = 2004
         private const val TV_GUIDE_TIMEOUT_MS = 10_000L
         private const val CNC_PROBE_TTL_MS = 5L * 60L * 1000L
         private const val CNC_RETRY_TTL_MS = 60L * 1000L

@@ -1,9 +1,12 @@
 package `is`.live.tv.data.repo
 
 import `is`.live.tv.data.jio.ChannelCatalogMerger
+import `is`.live.tv.data.jio.ClownIptvNormalizer
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioClock
+import `is`.live.tv.data.lang.ChannelClassifier
 import `is`.live.tv.data.lang.LanguageClassifier
+import java.net.URLEncoder
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.FilterMode
 import `is`.live.tv.data.model.RawStreamSpec
@@ -113,7 +116,10 @@ class CatalogRepository(
         }
     }
 
-    fun refreshFromManifests(manifestUrls: List<String>): Result<List<Channel>> {
+    fun refreshFromManifests(
+        manifestUrls: List<String>,
+        clownGenre: String = ClownIptvNormalizer.DEFAULT_GENRE
+    ): Result<List<Channel>> {
         val mergedMap = LinkedHashMap<String, MutableMergedChannel>(1024)
         var anyError: Throwable? = null
 
@@ -128,20 +134,35 @@ class CatalogRepository(
                 val manifestJson = JSONObject(manifestText)
                 val catalogsArr = manifestJson.optJSONArray("catalogs") ?: continue
 
+                val beforeCount = mergedMap.size
+                var catalogError: Throwable? = null
+                var catalogSucceeded = 0
                 for (i in 0 until catalogsArr.length()) {
                     val catObj = catalogsArr.optJSONObject(i) ?: continue
                     if (catObj.optString("type", "") != "tv") continue
                     val catalogId = catObj.optString("id", "").trim()
                     if (catalogId.isEmpty()) continue
 
-                    val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
-                    fetcher.openStream(catalogUrl).use { stream ->
-                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 32 * 1024).use { reader ->
-                            streamMetasArray(reader) { metaObj ->
-                                ingestMeta(metaObj, addonBase, mergedMap)
+                    try {
+                        if (ClownIptvNormalizer.isClownCatalog(catalogId)) {
+                            fetchClownIptvCatalog(addonBase, catalogId, clownGenre, mergedMap)
+                        } else {
+                            val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
+                            fetcher.openStream(catalogUrl).use { stream ->
+                                BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 32 * 1024).use { reader ->
+                                    streamMetasArray(reader) { metaObj ->
+                                        ingestMeta(metaObj, addonBase, mergedMap)
+                                    }
+                                }
                             }
                         }
+                        catalogSucceeded++
+                    } catch (t: Throwable) {
+                        catalogError = t
                     }
+                }
+                if (catalogSucceeded == 0 && catalogError != null && mergedMap.size == beforeCount) {
+                    anyError = catalogError
                 }
             } catch (t: Throwable) {
                 anyError = t
@@ -153,7 +174,7 @@ class CatalogRepository(
         }
 
         if (mergedMap.isEmpty()) {
-            return Result.failure(anyError ?: IllegalStateException("No channels returned from manifest"))
+            return Result.failure(IllegalStateException("No channels returned from manifest"))
         }
 
         val jioIndex = fetchJioNumberIndex()
@@ -288,33 +309,121 @@ class CatalogRepository(
     private fun alnumKey(s: String): String =
         s.lowercase().replace(ALNUM_REGEX, "")
 
+    private fun fetchClownIptvCatalog(
+        addonBase: String,
+        catalogId: String,
+        clownGenre: String,
+        mergedMap: LinkedHashMap<String, MutableMergedChannel>
+    ) {
+        val genres = if (clownGenre.equals("All", ignoreCase = true) || clownGenre.isBlank()) {
+            listOf("")
+        } else {
+            clownGenre.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("India") }
+        }
+        val seenIds = HashSet<String>(512)
+        for (genre in genres) {
+            var skip = 0
+            var consecutiveEmptyNew = 0
+            for (page in 0 until ClownIptvNormalizer.MAX_PAGES) {
+                val extra = buildString {
+                    if (genre.isNotEmpty()) {
+                        append("genre=").append(URLEncoder.encode(genre, "UTF-8").replace("+", "%20"))
+                    }
+                    if (skip > 0) {
+                        if (isNotEmpty()) append('&')
+                        append("skip=").append(skip)
+                    }
+                }
+                val catalogUrl = if (extra.isNotEmpty()) {
+                    "$addonBase/catalog/tv/$catalogId/$extra.json"
+                } else {
+                    "$addonBase/catalog/tv/$catalogId.json"
+                }
+                var pageCount = 0
+                var newCount = 0
+                try {
+                    fetcher.openStream(catalogUrl).use { stream ->
+                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 32 * 1024).use { reader ->
+                            streamMetasArray(reader) { metaObj ->
+                                pageCount++
+                                val rawId = metaObj.optString("id", "").trim()
+                                if (rawId.isNotEmpty() && seenIds.add(rawId)) {
+                                    newCount++
+                                    ingestMeta(metaObj, addonBase, mergedMap, clownRegionHint = genre)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Preserve pages already fetched instead of discarding the whole catalog.
+                    break
+                }
+                if (pageCount == 0 || pageCount < ClownIptvNormalizer.PAGE_SIZE) break
+                if (newCount == 0) {
+                    consecutiveEmptyNew++
+                    if (consecutiveEmptyNew >= 2) break
+                } else {
+                    consecutiveEmptyNew = 0
+                }
+                skip += ClownIptvNormalizer.SKIP_STEP
+            }
+        }
+    }
+
     private fun ingestMeta(
         metaObj: JSONObject,
         addonBase: String,
-        mergedMap: LinkedHashMap<String, MutableMergedChannel>
+        mergedMap: LinkedHashMap<String, MutableMergedChannel>,
+        clownRegionHint: String = ""
     ) {
         val rawId = metaObj.optString("id", "").trim()
-        val name = metaObj.optString("name", "").trim()
-        if (rawId.isEmpty() || name.isEmpty()) return
+        val rawName = metaObj.optString("name", "").trim()
+        if (rawId.isEmpty() || rawName.isEmpty()) return
+        if (ClownIptvNormalizer.isMaintenancePlaceholder(rawName)) return
+
+        val decoded = CncPayloadDecoder.decode(rawId) ?: return
+        val (provider, specs) = decoded
+        val firstUrl = specs.firstOrNull()?.url.orEmpty()
+        if (ClownIptvNormalizer.isMaintenancePlaceholder(rawName, firstUrl)) return
+
+        val isClown = provider.equals(ClownIptvNormalizer.PROVIDER_CLOWN, ignoreCase = true)
+        val clownNorm = if (isClown) ClownIptvNormalizer.normalize(rawName, clownRegionHint) else null
+        val name = clownNorm?.displayName?.ifBlank { rawName } ?: rawName
+        if (ChannelClassifier.isJunkTestChannel(name)) return
 
         val normalizedName = LanguageClassifier.normalizeKey(name)
         if (TEST_CHANNEL_NAMES.contains(normalizedName)) return
 
-        val decoded = CncPayloadDecoder.decode(rawId) ?: return
-        val (provider, specs) = decoded
-        updateLatestCncTokensFromSpecs(addonBase, specs, forceUpdate = true)
-        val rawCat = specs.firstOrNull { it.nation.isNotBlank() }?.nation ?: ""
-        val category = normalizeCategory(rawCat)
+        if (!isClown) {
+            updateLatestCncTokensFromSpecs(addonBase, specs, forceUpdate = true)
+        }
+        val rawCat = specs.firstOrNull { it.nation.isNotBlank() }?.nation.orEmpty()
+        val category = if (isClown) {
+            ChannelClassifier.refineCategory(name, clownNorm?.catHint ?: rawCat)
+        } else {
+            normalizeCategory(rawCat)
+        }
         val poster = metaObj.optString("poster", "").ifBlank {
             specs.firstOrNull { it.poster.isNotBlank() }?.poster ?: ""
         }
-        val isHd = isHdName(name)
-        val langs = classifier.classify(name, category)
+        val isHd = clownNorm?.isHd ?: isHdName(name)
+        val langs = if (isClown) {
+            val hint = clownNorm?.langHint.orEmpty()
+            ChannelClassifier.refineLanguages(
+                name,
+                "${clownNorm?.catHint.orEmpty()} $hint",
+                if (hint.isNotBlank()) listOf(hint) else emptyList()
+            )
+        } else {
+            classifier.classify(name, category)
+        }
         val source = StreamSource(
             addonBase = addonBase,
             rawCncId = rawId,
             provider = provider,
-            streams = specs
+            streams = specs,
+            languageTag = if (isClown) clownNorm?.langHint.orEmpty() else "",
+            sourceLabel = clownNorm?.sourceLabel.orEmpty()
         )
 
         val existing = mergedMap[normalizedName]
@@ -467,7 +576,7 @@ class CatalogRepository(
                 out.writeByte('L'.code)
                 out.writeByte('T'.code)
                 out.writeByte('V'.code)
-                out.writeByte('1'.code)
+                out.writeByte('2'.code)
                 writeBinStr(out, fingerprint)
                 out.writeInt(channels.size)
                 for (ch in channels) {
@@ -490,6 +599,7 @@ class CatalogRepository(
                         writeBinStr(out, s.provider)
                         writeBinStr(out, s.jioChannelId)
                         writeBinStr(out, s.languageTag)
+                        writeBinStr(out, s.sourceLabel)
                         out.writeBoolean(s.isCatchup)
                         out.writeInt(s.streams.size)
                         for (sp in s.streams) {
@@ -538,7 +648,7 @@ class CatalogRepository(
                     magic[0] == 'L'.code.toByte() &&
                     magic[1] == 'T'.code.toByte() &&
                     magic[2] == 'V'.code.toByte() &&
-                    magic[3] == '1'.code.toByte()
+                    magic[3] == '2'.code.toByte()
                 ) {
                     val inp = DataInputStream(bis)
                     val fp = readBinStr(inp) ?: return null
@@ -572,6 +682,7 @@ class CatalogRepository(
                             val provider = readBinStr(inp) ?: return null
                             val srcJioId = readBinStr(inp) ?: return null
                             val langTag = readBinStr(inp) ?: return null
+                            val sourceLabel = readBinStr(inp) ?: return null
                             val srcCatchup = inp.readBoolean()
                             val specCount = inp.readInt()
                             if (specCount < 0 || specCount > 200) return null
@@ -628,7 +739,8 @@ class CatalogRepository(
                                     streams = specs,
                                     jioChannelId = srcJioId,
                                     languageTag = langTag,
-                                    isCatchup = srcCatchup
+                                    isCatchup = srcCatchup,
+                                    sourceLabel = sourceLabel
                                 )
                             )
                         }
@@ -714,6 +826,7 @@ class CatalogRepository(
                 put("provider", s.provider)
                 if (s.jioChannelId.isNotEmpty()) put("jioChannelId", s.jioChannelId)
                 if (s.languageTag.isNotEmpty()) put("languageTag", s.languageTag)
+                if (s.sourceLabel.isNotEmpty()) put("sourceLabel", s.sourceLabel)
                 if (s.isCatchup) put("isCatchup", true)
                 val specArr = JSONArray()
                 for (sp in s.streams) {
@@ -804,7 +917,8 @@ class CatalogRepository(
                         streams = specs,
                         jioChannelId = sObj.optString("jioChannelId", ""),
                         languageTag = sObj.optString("languageTag", ""),
-                        isCatchup = sObj.optBoolean("isCatchup", false)
+                        isCatchup = sObj.optBoolean("isCatchup", false),
+                        sourceLabel = sObj.optString("sourceLabel", "")
                     )
                 )
             }

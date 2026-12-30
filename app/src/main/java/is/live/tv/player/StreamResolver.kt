@@ -1,9 +1,11 @@
 package `is`.live.tv.player
 
 import `is`.live.tv.data.jio.ChannelCatalogMerger
+import `is`.live.tv.data.jio.ClownIptvNormalizer
 import `is`.live.tv.data.jio.FastM3uSourceRepository
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioClock
+import `is`.live.tv.data.jio.PenguPlayRepository
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.model.Channel
@@ -38,6 +40,18 @@ sealed class PlaybackCandidate {
         val jioChannelId: String,
         override val sourceIndex: Int,
         override val provider: String = ChannelCatalogMerger.PROVIDER_ZEE
+    ) : PlaybackCandidate() {
+        override val url: String = ""
+        override val userAgent: String = ""
+        override val cookie: String = ""
+        override val headers: Map<String, String> = emptyMap()
+    }
+
+    data class PenguAuthLazy(
+        val penguId: String,
+        val addonBase: String,
+        override val sourceIndex: Int,
+        override val provider: String = PenguPlayRepository.PROVIDER_PENGU
     ) : PlaybackCandidate() {
         override val url: String = ""
         override val userAgent: String = ""
@@ -94,6 +108,8 @@ object StreamResolver {
     fun sourceTier(src: StreamSource): String = when {
         src.provider.equals(ChannelCatalogMerger.PROVIDER_JIO, ignoreCase = true) -> "JioTV"
         src.provider.equals(ChannelCatalogMerger.PROVIDER_ZEE, ignoreCase = true) -> "ZeeRepo"
+        src.provider == PenguPlayRepository.PROVIDER_PENGU -> "PenguPlay"
+        src.provider.equals(ClownIptvNormalizer.PROVIDER_CLOWN, ignoreCase = true) -> "ClownIPTV"
         src.provider == SamsungTvPlusRepository.PROVIDER_SAMSUNG -> "SamsungTV+"
         src.provider == FastM3uSourceRepository.PROVIDER_XIAOMI -> "XiaomiTV+"
         src.provider == FastM3uSourceRepository.PROVIDER_TCL -> "TCLPlus"
@@ -106,11 +122,10 @@ object StreamResolver {
     }
 
     /**
-     * Lightweight background reachability probe for CNCVerse streams.
-     * Prioritizes non-Jio proxy/HLS streams (e.g. sxcce.dpdns.org) because embedded
-     * cdn.jio.com links often return 403 without session cookies. If all cached stream URLs
-     * are expired/failing (e.g. server rotated HMAC token), verifies addon manifest reachability
-     * so "Hide When Unavailable" doesn't falsely hide CNCVerse before auto-refresh runs.
+     * Lightweight background reachability probe for CNCVerse JioTV+/Hotstar streams.
+     * Excludes ClownIPTV (probed independently) and maintenance placeholder streams
+     * (`DOWN.mp4` / `MAINTENANCE - CONTACT ADMIN`) so "Hide When Unavailable" hides
+     * JioTV+ promptly during upstream maintenance outages.
      */
     fun probeCncVerseReachable(cncChannels: List<Channel>, timeoutMs: Int = 6_000): Boolean {
         val cncSources = cncChannels.asSequence()
@@ -120,6 +135,7 @@ object StreamResolver {
         val rawStreams = cncSources.asSequence()
             .flatMap { it.streams.asSequence() }
             .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+            .filterNot { ClownIptvNormalizer.isMaintenancePlaceholder(it.title, it.url) }
             .filterNot { isTokenExpiringSoon(it.url, it.cookie, marginSec = 30L) }
             .map { it.url to it.userAgent.ifBlank { JTV_DEFAULT_UA } }
             .distinctBy { it.first }
@@ -128,65 +144,57 @@ object StreamResolver {
         val jioOnly = rawStreams.filter { it.first.contains("cdn.jio.com", ignoreCase = true) }.take(2)
         val sampleUrls = (nonJio + jioOnly).take(5)
         for ((urlStr, ua) in sampleUrls) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = timeoutMs
-                    readTimeout = timeoutMs
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", ua)
-                }
-                val code = conn.responseCode
-                JioClock.learn(conn.date)
-                if (code in 200..299) {
-                    val snippet = conn.inputStream.use { inp ->
-                        val buf = ByteArray(256)
-                        val n = inp.read(buf)
-                        if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
-                    }
-                    if (snippet.contains("#EXTM3U") || snippet.contains("<MPD") || snippet.isNotBlank()) {
-                        return true
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                conn?.disconnect()
-            }
-        }
-        val addonBases = cncSources.asSequence()
-            .map { it.addonBase.trim().trimEnd('/') }
-            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
-            .distinct()
-            .take(3)
-            .toList()
-        for (base in addonBases) {
-            val manifestUrl = if (base.endsWith("/manifest.json", ignoreCase = true)) base else "$base/manifest.json"
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(manifestUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = timeoutMs
-                    readTimeout = timeoutMs
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "LiveTV/1.0 (AndroidTV)")
-                }
-                val code = conn.responseCode
-                JioClock.learn(conn.date)
-                if (code in 200..299) {
-                    val snippet = conn.inputStream.use { inp ->
-                        val buf = ByteArray(256)
-                        val n = inp.read(buf)
-                        if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
-                    }
-                    if (snippet.contains("catalogs", ignoreCase = true)) return true
-                }
-            } catch (_: Exception) {
-            } finally {
-                conn?.disconnect()
-            }
+            if (probeStreamUrlOk(urlStr, ua, timeoutMs)) return true
         }
         return false
+    }
+
+    /**
+     * Lightweight background reachability probe for CNCVerse ClownIPTV streams.
+     * Runs independently from JioTV+ so either section can be hidden when unavailable.
+     */
+    fun probeClownIptvReachable(channels: List<Channel>, timeoutMs: Int = 6_000): Boolean {
+        val sampleUrls = channels.asSequence()
+            .flatMap { it.sources.asSequence() }
+            .filter { sourceTier(it) == "ClownIPTV" }
+            .flatMap { it.streams.asSequence() }
+            .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+            .filterNot { ClownIptvNormalizer.isMaintenancePlaceholder(it.title, it.url) }
+            .map { it.url to it.userAgent.ifBlank { "LiveTV/1.0 (AndroidTV)" } }
+            .distinctBy { it.first }
+            .take(4)
+            .toList()
+        for ((urlStr, ua) in sampleUrls) {
+            if (probeStreamUrlOk(urlStr, ua, timeoutMs)) return true
+        }
+        return false
+    }
+
+    private fun probeStreamUrlOk(urlStr: String, ua: String, timeoutMs: Int): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", ua)
+            }
+            val code = conn.responseCode
+            JioClock.learn(conn.date)
+            if (code in 200..299) {
+                val snippet = conn.inputStream.use { inp ->
+                    val buf = ByteArray(256)
+                    val n = inp.read(buf)
+                    if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                }
+                snippet.contains("#EXTM3U") || snippet.contains("<MPD") || snippet.isNotBlank()
+            } else false
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun buildEffectiveLanguageOrder(
@@ -265,11 +273,13 @@ object StreamResolver {
         isJioLoggedIn: Boolean = true,
         jioEnabled: Boolean = true,
         cncEnabled: Boolean = true,
+        clownEnabled: Boolean = true,
         zeeEnabled: Boolean = true,
         samsungEnabled: Boolean = true,
         xiaomiEnabled: Boolean = true,
         tclEnabled: Boolean = true,
         iptvOrgEnabled: Boolean = true,
+        penguEnabled: Boolean = true,
         streamPreference: StreamPreference = StreamPreference.DASH_FIRST,
         preferredLanguageName: String? = null,
         explicitSourceIndex: Int = -1,
@@ -313,16 +323,34 @@ object StreamResolver {
                 continue
             }
 
+            if (!channel.isCustomPlaylist && source.provider == PenguPlayRepository.PROVIDER_PENGU) {
+                val pid = source.jioChannelId.ifBlank { source.rawCncId }
+                if (!penguEnabled || pid.isBlank() || source.addonBase.isBlank()) {
+                    continue
+                }
+                result.add(
+                    PlaybackCandidate.PenguAuthLazy(
+                        penguId = pid,
+                        addonBase = source.addonBase,
+                        sourceIndex = sourceIdx,
+                        provider = source.provider
+                    )
+                )
+                continue
+            }
+
+            val isClown = source.provider.equals(ClownIptvNormalizer.PROVIDER_CLOWN, ignoreCase = true)
             val isSamsung = source.provider == SamsungTvPlusRepository.PROVIDER_SAMSUNG
             val isXiaomi = source.provider == FastM3uSourceRepository.PROVIDER_XIAOMI
             val isTcl = source.provider == FastM3uSourceRepository.PROVIDER_TCL
             val isIptvOrg = source.provider == PublicIptvRepository.PROVIDER_IPTV_ORG
             val isUserPlaylist = source.provider.startsWith("Playlist:")
+            if (isClown && !clownEnabled) continue
             if (isSamsung && !samsungEnabled) continue
             if (isXiaomi && !xiaomiEnabled) continue
             if (isTcl && !tclEnabled) continue
             if (isIptvOrg && !iptvOrgEnabled) continue
-            if (!isSamsung && !isXiaomi && !isTcl && !isIptvOrg && !isUserPlaylist && !channel.isCustomPlaylist && !cncEnabled) continue
+            if (!isClown && !isSamsung && !isXiaomi && !isTcl && !isIptvOrg && !isUserPlaylist && !channel.isCustomPlaylist && !cncEnabled) continue
 
             val dashList = ArrayList<PlaybackCandidate>()
             val hlsList = ArrayList<PlaybackCandidate>()
@@ -409,7 +437,11 @@ object StreamResolver {
     }
 
     fun isCncCandidate(cand: PlaybackCandidate, channel: Channel? = null): Boolean {
-        if (cand is PlaybackCandidate.JioAuthLazy || cand is PlaybackCandidate.ZeeAuthLazy) return false
+        if (cand is PlaybackCandidate.JioAuthLazy ||
+            cand is PlaybackCandidate.ZeeAuthLazy ||
+            cand is PlaybackCandidate.PenguAuthLazy
+        ) return false
+        if (cand.provider.equals(ClownIptvNormalizer.PROVIDER_CLOWN, ignoreCase = true)) return false
         val tier = channel?.sources?.getOrNull(cand.sourceIndex)?.let { sourceTier(it) }
         if (tier != null) return tier == "CNCVerse"
         return cand.provider.equals("JioTvPlus", ignoreCase = true) ||
@@ -478,12 +510,16 @@ object StreamResolver {
             is PlaybackCandidate.DirectHls -> cand.copy(url = u, cookie = c)
             is PlaybackCandidate.BridgeProxyHls -> cand.copy(url = u, cookie = c)
             is PlaybackCandidate.JioAuthLazy,
-            is PlaybackCandidate.ZeeAuthLazy -> cand
+            is PlaybackCandidate.ZeeAuthLazy,
+            is PlaybackCandidate.PenguAuthLazy -> cand
         }
     }
 
     internal fun isCandidateTokenExpired(cand: PlaybackCandidate): Boolean {
-        if (cand is PlaybackCandidate.JioAuthLazy || cand is PlaybackCandidate.ZeeAuthLazy) return false
+        if (cand is PlaybackCandidate.JioAuthLazy ||
+            cand is PlaybackCandidate.ZeeAuthLazy ||
+            cand is PlaybackCandidate.PenguAuthLazy
+        ) return false
         return isTokenExpiringSoon(cand.url, cand.cookie, marginSec = 60L)
     }
 

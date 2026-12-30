@@ -13,8 +13,10 @@ import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import `is`.live.tv.R
+import `is`.live.tv.data.jio.ClownIptvNormalizer
 import `is`.live.tv.data.jio.CustomPlaylistRepository
 import `is`.live.tv.data.jio.FastM3uSourceRepository
+import `is`.live.tv.data.jio.PenguPlayRepository
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.ZeeRepository
@@ -59,7 +61,12 @@ class SettingsOverlay(
     private val onBannerButtonsChanged: () -> Unit = {},
     private val onSubtitleStyleChanged: () -> Unit = {},
     private val onSourceOrderChanged: () -> Unit = {},
-    private val onCncHideUnavailableChanged: () -> Unit = {}
+    private val onCncHideUnavailableChanged: () -> Unit = {},
+    private val onClownHideUnavailableChanged: () -> Unit = {},
+    private val onPenguHideUnavailableChanged: () -> Unit = {},
+    private val onExportBackup: () -> Unit = {},
+    private val onImportBackup: () -> Unit = {},
+    private val onBackupRestored: () -> Unit = {}
 ) {
 
     interface Host {
@@ -67,6 +74,8 @@ class SettingsOverlay(
         fun getAllDiscoveredCategories(): List<String>
         fun getChannelCountSummary(): String
         fun getCncProbeStatus(): String = ""
+        fun getClownProbeStatus(): String = ""
+        fun getPenguProbeStatus(): String = ""
     }
 
     private enum class Page {
@@ -75,17 +84,21 @@ class SettingsOverlay(
         SOURCE_ORDER,
         SOURCE_JIOTV,
         SOURCE_CNCVERSE,
+        SOURCE_CNC_JIOTV,
+        SOURCE_CNC_CLOWN,
         SOURCE_ZEEREPO,
         SOURCE_SAMSUNG,
         SOURCE_XIAOMI,
         SOURCE_TCL,
         SOURCE_IPTV_ORG,
+        SOURCE_PENGU,
         SOURCE_PLAYLISTS,
         REGION_PICKER,
         DISPLAY,
         SUBTITLES,
         BANNER_BUTTONS,
         PLAYBACK,
+        BACKUP,
         HIDDEN_LANGUAGES,
         CATEGORIES,
         PREFERRED_AUDIO,
@@ -189,10 +202,11 @@ class SettingsOverlay(
                 hide()
                 onClose()
             }
-            Page.SOURCES, Page.DISPLAY, Page.PLAYBACK, Page.CREDITS -> navigateTo(Page.ROOT)
+            Page.SOURCES, Page.DISPLAY, Page.PLAYBACK, Page.BACKUP, Page.CREDITS -> navigateTo(Page.ROOT)
             Page.SOURCE_ORDER, Page.SOURCE_JIOTV, Page.SOURCE_CNCVERSE, Page.SOURCE_ZEEREPO,
             Page.SOURCE_SAMSUNG, Page.SOURCE_XIAOMI, Page.SOURCE_TCL,
-            Page.SOURCE_IPTV_ORG, Page.SOURCE_PLAYLISTS -> navigateTo(Page.SOURCES)
+            Page.SOURCE_IPTV_ORG, Page.SOURCE_PENGU, Page.SOURCE_PLAYLISTS -> navigateTo(Page.SOURCES)
+            Page.SOURCE_CNC_JIOTV, Page.SOURCE_CNC_CLOWN -> navigateTo(Page.SOURCE_CNCVERSE)
             Page.REGION_PICKER -> navigateTo(regionPickerTarget)
             Page.HIDDEN_LANGUAGES, Page.CATEGORIES, Page.ACCENT_COLOR,
             Page.BANNER_BUTTONS, Page.SUBTITLES -> navigateTo(Page.DISPLAY)
@@ -224,7 +238,8 @@ class SettingsOverlay(
                 val summary = host?.getChannelCountSummary() ?: ""
                 val enabledCount = listOf(
                     settings.jioTvEnabled,
-                    settings.cncVerseEnabled,
+                    settings.cncVerseEnabled && (settings.cncJioEnabled || settings.clownIptvEnabled),
+                    settings.penguEnabled && settings.penguManifestUrl.isNotBlank(),
                     settings.zeeRepoEnabled,
                     settings.samsungTvEnabled,
                     settings.xiaomiTvEnabled,
@@ -236,7 +251,7 @@ class SettingsOverlay(
                         "group_sources",
                         "Content Sources",
                         "$enabledCount active",
-                        "Manage JioTV, CNCVerse, Zee Repository, Samsung TV+, Xiaomi TV+, TCL Channel, Public IPTV, and your own M3U/M3U8 playlists.\n\n$summary"
+                        "Manage JioTV, CNCVerse (JioTV+ & ClownIPTV), PenguPlay, Zee Repository, Samsung TV+, Xiaomi TV+, TCL Channel, Public IPTV, and your own M3U/M3U8 playlists.\n\n$summary"
                     ),
                     SimplePillItem(
                         "group_display",
@@ -249,6 +264,12 @@ class SettingsOverlay(
                         "Playback & Streaming",
                         "",
                         "Configure stream priority, locked resolution quality, aspect ratio, preferred audio language, pause resume behaviour, live edge offset, and buffer size."
+                    ),
+                    SimplePillItem(
+                        "open_backup",
+                        "Backup & Restore",
+                        "${settings.favourites.size} favs",
+                        "Export or import your favourites, channel numbering, categories, banner buttons, custom playlists, and settings as JSON."
                     ),
                     SimplePillItem(
                         "open_donate",
@@ -292,7 +313,7 @@ class SettingsOverlay(
                         "open_src_cnc",
                         "CNCVerse Addon",
                         if (settings.cncVerseEnabled) "Enabled" else "Disabled",
-                        "Community Stremio addon source for additional channels and fallback streams.\n\n$cncDetail"
+                        "Community Stremio addon providing two independent sections: JioTV+ and ClownIPTV.\n\n$cncDetail"
                     ),
                     SimplePillItem(
                         "open_src_zee",
@@ -323,6 +344,16 @@ class SettingsOverlay(
                         "Public IPTV (iptv-org)",
                         if (settings.publicIptvEnabled) "Enabled" else "Disabled",
                         "Community-curated free-to-air public television channels across India and global regions.\n\nRegion: ${PublicIptvRepository.regionLabel(settings.publicIptvRegion)}"
+                    ),
+                    SimplePillItem(
+                        "open_src_pengu",
+                        "PenguPlay Addon",
+                        when {
+                            settings.penguManifestUrl.isBlank() -> "Not set"
+                            settings.penguEnabled -> "Enabled"
+                            else -> "Disabled"
+                        },
+                        "Stremio live TV addon (pengu.uk) using your own auth token or manifest URL. Streams are resolved live on playback and merged with existing channels."
                     ),
                     SimplePillItem(
                         "open_src_playlists",
@@ -433,23 +464,39 @@ class SettingsOverlay(
             }
             Page.SOURCE_CNCVERSE -> {
                 headerTitle.text = "CNCVerse Addon"
-                subtitleView.text = "Stremio addon links and catalog synchronization"
+                subtitleView.text = "Manage JioTV+ and ClownIPTV sections separately"
                 val lastSync = if (settings.lastSyncMs > 0L) {
                     SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(settings.lastSyncMs))
                 } else "Never"
                 val summary = host?.getChannelCountSummary() ?: ""
+                val jioVal = when {
+                    !settings.cncVerseEnabled || !settings.cncJioEnabled -> "Disabled"
+                    settings.cncHideUnavailable && host?.getCncProbeStatus()?.contains("Hidden") == true -> "Hidden"
+                    else -> "Enabled"
+                }
+                val clownVal = when {
+                    !settings.cncVerseEnabled || !settings.clownIptvEnabled -> "Disabled"
+                    settings.clownIptvHideUnavailable && host?.getClownProbeStatus()?.contains("Hidden") == true -> "Hidden"
+                    else -> "Enabled · ${settings.clownIptvGenre}"
+                }
                 listOf(
                     SimplePillItem(
-                        "toggle_src_cnc",
-                        "Enable CNCVerse",
-                        if (settings.cncVerseEnabled) "On" else "Off",
-                        "Include CNCVerse addon channels and use them as fallback streams."
+                        "open_cnc_jiotv",
+                        "JioTV+ (CNCVerse)",
+                        jioVal,
+                        "Open JioTV+ settings: enable/disable independently, hide automatically during upstream maintenance or outages, and sync."
                     ),
                     SimplePillItem(
-                        "toggle_cnc_hide_unavailable",
-                        "Hide When Unavailable",
-                        if (settings.cncHideUnavailable) host?.getCncProbeStatus().orEmpty().ifBlank { "On" } else "Off",
-                        "Tests CNCVerse streams in the background. When unreachable, CNCVerse-only channels are hidden while JioTV, ZeeRepo, Samsung, Xiaomi, TCL, Public IPTV, and Custom Playlists stay visible."
+                        "open_cnc_clown",
+                        "ClownIPTV (CNCVerse)",
+                        clownVal,
+                        "Open ClownIPTV settings: enable/disable independently, hide automatically when unavailable, choose region/genre (default: India), and sync."
+                    ),
+                    SimplePillItem(
+                        "toggle_src_cnc",
+                        "Enable CNCVerse Addon",
+                        if (settings.cncVerseEnabled) "On" else "Off",
+                        "Master toggle for all CNCVerse addon catalogs (both JioTV+ and ClownIPTV)."
                     ),
                     SimplePillItem(
                         "manifest_urls",
@@ -465,9 +512,63 @@ class SettingsOverlay(
                     ),
                     SimplePillItem(
                         "refresh_now",
-                        "Synchronize Now",
+                        "Synchronize All Now",
                         lastSync,
-                        "Immediately download updated catalogs and fresh tokens.\n\nLast sync: $lastSync\n$summary"
+                        "Immediately download updated JioTV+ and ClownIPTV catalogs and fresh tokens.\n\nLast sync: $lastSync\n$summary"
+                    )
+                )
+            }
+            Page.SOURCE_CNC_JIOTV -> {
+                headerTitle.text = "JioTV+ (CNCVerse)"
+                subtitleView.text = "Independent settings for CNCVerse JioTV+ streams"
+                listOf(
+                    SimplePillItem(
+                        "toggle_cnc_jio",
+                        "Enable JioTV+",
+                        if (settings.cncVerseEnabled && settings.cncJioEnabled) "On" else "Off",
+                        "Include JioTV+ and Hotstar streams from CNCVerse without affecting ClownIPTV."
+                    ),
+                    SimplePillItem(
+                        "toggle_cnc_hide_unavailable",
+                        "Hide When Unavailable",
+                        if (settings.cncHideUnavailable) host?.getCncProbeStatus().orEmpty().ifBlank { "On" } else "Off",
+                        "Tests JioTV+ streams in the background (rejects maintenance placeholders). When unreachable, JioTV+ channels are hidden while ClownIPTV and all other sources remain visible."
+                    ),
+                    SimplePillItem(
+                        "refresh_cnc_jio",
+                        "Sync JioTV+ Now",
+                        "",
+                        "Refresh CNCVerse catalogs and re-check JioTV+ availability immediately."
+                    )
+                )
+            }
+            Page.SOURCE_CNC_CLOWN -> {
+                headerTitle.text = "ClownIPTV (CNCVerse)"
+                subtitleView.text = "Independent settings for CNCVerse ClownIPTV streams"
+                listOf(
+                    SimplePillItem(
+                        "toggle_cnc_clown",
+                        "Enable ClownIPTV",
+                        if (settings.cncVerseEnabled && settings.clownIptvEnabled) "On" else "Off",
+                        "Include ClownIPTV live channels from CNCVerse without affecting JioTV+."
+                    ),
+                    SimplePillItem(
+                        "toggle_clown_hide_unavailable",
+                        "Hide When Unavailable",
+                        if (settings.clownIptvHideUnavailable) host?.getClownProbeStatus().orEmpty().ifBlank { "On" } else "Off",
+                        "Tests ClownIPTV streams in the background. When unreachable, ClownIPTV channels are hidden while JioTV+ and all other sources remain visible."
+                    ),
+                    SimplePillItem(
+                        "clown_genre_pick",
+                        "Region / Genre",
+                        ClownIptvNormalizer.genreLabel(settings.clownIptvGenre),
+                        "Select which ClownIPTV catalog region to load. India (Recommended) fetches all Indian SD & HD channels cleanly."
+                    ),
+                    SimplePillItem(
+                        "refresh_cnc_clown",
+                        "Sync ClownIPTV Now",
+                        "",
+                        "Download the latest ClownIPTV lineup for the selected region and re-check availability."
                     )
                 )
             }
@@ -590,11 +691,73 @@ class SettingsOverlay(
                     )
                 )
             }
+            Page.SOURCE_PENGU -> {
+                headerTitle.text = "PenguPlay Addon"
+                subtitleView.text = "Live Indian TV streams via pengu.uk Stremio addon"
+                val hasUrl = settings.penguManifestUrl.isNotBlank()
+                listOf(
+                    SimplePillItem(
+                        "toggle_src_pengu",
+                        "Enable PenguPlay",
+                        if (settings.penguEnabled && hasUrl) "On" else "Off",
+                        "Adds live TV channels from your configured PenguPlay addon, grouped into SD and HD with duplicate feeds attached as alternate sources."
+                    ),
+                    SimplePillItem(
+                        "toggle_pengu_hide_unavailable",
+                        "Hide When Unavailable",
+                        if (settings.penguHideUnavailable) host?.getPenguProbeStatus().orEmpty().ifBlank { "On" } else "Off",
+                        "Tests PenguPlay manifest and live stream availability in the background. When unreachable, PenguPlay-only channels are hidden while other sources remain visible."
+                    ),
+                    SimplePillItem(
+                        "pengu_edit_url",
+                        "Manifest URL / Auth Token",
+                        if (hasUrl) "Configured" else "Not set",
+                        "Paste your PenguPlay manifest.json URL or just your auth_token. Saved locally on this device only."
+                    ),
+                    SimplePillItem(
+                        "toggle_pengu_24x7",
+                        "Include 24/7 Movie & Actor Channels",
+                        if (settings.penguInclude24x7) "On" else "Off",
+                        "When off (recommended), hides 24/7 actor, singer, director, and dubbed movie loops to keep the TV guide clean."
+                    ),
+                    SimplePillItem(
+                        "pengu_refresh",
+                        "Sync PenguPlay Now",
+                        "",
+                        "Fetch the latest PenguPlay live TV catalog using your configured URL or auth token."
+                    )
+                )
+            }
+            Page.BACKUP -> {
+                headerTitle.text = "Backup & Restore"
+                subtitleView.text = "Export or import favourites and app settings"
+                listOf(
+                    SimplePillItem(
+                        "backup_export",
+                        "Export Settings & Favourites",
+                        "${settings.favourites.size} favs",
+                        "Saves a JSON backup containing favourites, language/category preferences, channel numbering, banner buttons, source settings, and custom playlists. JioTV login tokens are excluded for safety."
+                    ),
+                    SimplePillItem(
+                        "backup_import",
+                        "Import Backup File",
+                        "",
+                        "Choose a previously exported LiveTV JSON backup file to restore your favourites and settings."
+                    ),
+                    SimplePillItem(
+                        "backup_import_paste",
+                        "Paste Backup JSON",
+                        "",
+                        "Useful on Android TV boxes without a file manager: paste exported JSON text directly to restore."
+                    )
+                )
+            }
             Page.REGION_PICKER -> {
                 val (title, regions, activeCode) = when (regionPickerTarget) {
                     Page.SOURCE_SAMSUNG -> Triple("Samsung TV+ Region", SamsungTvPlusRepository.getAvailableRegions(), settings.samsungRegion)
                     Page.SOURCE_XIAOMI -> Triple("Xiaomi TV+ Region", FastM3uSourceRepository.REGIONS, settings.xiaomiRegion)
                     Page.SOURCE_TCL -> Triple("TCL Channel Region", FastM3uSourceRepository.REGIONS, settings.tclRegion)
+                    Page.SOURCE_CNC_CLOWN -> Triple("ClownIPTV Region / Genre", ClownIptvNormalizer.AVAILABLE_GENRES, settings.clownIptvGenre)
                     else -> Triple("Public IPTV Region", PublicIptvRepository.REGIONS, settings.publicIptvRegion)
                 }
                 headerTitle.text = title
@@ -671,7 +834,7 @@ class SettingsOverlay(
                         "channel_numbering",
                         "Channel Numbering",
                         settings.channelNumbering.label,
-                        "Choose channel numbering: JioTV ID (e.g. 173 Aaj Tak), Jio STB Number (e.g. 1001), or Tata Play Number (e.g. 508 Aaj Tak HD, 115 Star Plus HD)."
+                        "Default (101+): grouped by category, then language (Hindi first), then JioTV ID order with SD & HD paired together. Or JioTV ID, Jio STB Number, or Tata Play Number."
                     ),
                     SimplePillItem(
                         "open_subtitles",
@@ -1006,7 +1169,75 @@ class SettingsOverlay(
             item.id == "open_src_xiaomi" -> navigateTo(Page.SOURCE_XIAOMI)
             item.id == "open_src_tcl" -> navigateTo(Page.SOURCE_TCL)
             item.id == "open_src_iptvorg" -> navigateTo(Page.SOURCE_IPTV_ORG)
+            item.id == "open_src_pengu" -> navigateTo(Page.SOURCE_PENGU)
             item.id == "open_src_playlists" -> navigateTo(Page.SOURCE_PLAYLISTS)
+            item.id == "open_backup" -> navigateTo(Page.BACKUP)
+            item.id == "backup_export" -> onExportBackup()
+            item.id == "backup_import" -> onImportBackup()
+            item.id == "backup_import_paste" -> showImportJsonPasteDialog()
+            item.id == "toggle_src_pengu" -> {
+                if (!settings.penguEnabled && settings.penguManifestUrl.isBlank()) {
+                    showPenguUrlEditorDialog()
+                } else {
+                    settings.penguEnabled = !settings.penguEnabled
+                    renderPage(Page.SOURCE_PENGU, resetFocus = false)
+                    onSourcesChanged()
+                    if (settings.penguEnabled) onRefreshSource("pengu")
+                }
+            }
+            item.id == "pengu_edit_url" -> showPenguUrlEditorDialog()
+            item.id == "toggle_pengu_24x7" -> {
+                settings.penguInclude24x7 = !settings.penguInclude24x7
+                renderPage(Page.SOURCE_PENGU, resetFocus = false)
+                onSourcesChanged()
+            }
+            item.id == "toggle_pengu_hide_unavailable" -> {
+                settings.penguHideUnavailable = !settings.penguHideUnavailable
+                onPenguHideUnavailableChanged()
+                renderPage(Page.SOURCE_PENGU, resetFocus = false)
+            }
+            item.id == "open_cnc_jiotv" -> navigateTo(Page.SOURCE_CNC_JIOTV)
+            item.id == "open_cnc_clown" -> navigateTo(Page.SOURCE_CNC_CLOWN)
+            item.id == "toggle_cnc_jio" -> {
+                settings.cncJioEnabled = !settings.cncJioEnabled
+                if (settings.cncJioEnabled) settings.cncVerseEnabled = true
+                onSourcesChanged()
+                renderPage(Page.SOURCE_CNC_JIOTV, resetFocus = false)
+            }
+            item.id == "toggle_cnc_clown" -> {
+                settings.clownIptvEnabled = !settings.clownIptvEnabled
+                if (settings.clownIptvEnabled) settings.cncVerseEnabled = true
+                onSourcesChanged()
+                renderPage(Page.SOURCE_CNC_CLOWN, resetFocus = false)
+            }
+            item.id == "toggle_clown_hide_unavailable" -> {
+                settings.clownIptvHideUnavailable = !settings.clownIptvHideUnavailable
+                onClownHideUnavailableChanged()
+                renderPage(Page.SOURCE_CNC_CLOWN, resetFocus = false)
+            }
+            item.id == "clown_genre_pick" -> {
+                regionPickerTarget = Page.SOURCE_CNC_CLOWN
+                navigateTo(Page.REGION_PICKER)
+            }
+            item.id == "refresh_cnc_jio" -> {
+                settings.cncVerseEnabled = true
+                settings.cncJioEnabled = true
+                onRefreshSource("cnc")
+                renderPage(Page.SOURCE_CNC_JIOTV, resetFocus = false)
+            }
+            item.id == "refresh_cnc_clown" -> {
+                settings.cncVerseEnabled = true
+                settings.clownIptvEnabled = true
+                onRefreshSource("cnc")
+                renderPage(Page.SOURCE_CNC_CLOWN, resetFocus = false)
+            }
+            item.id == "pengu_refresh" -> {
+                if (settings.penguManifestUrl.isBlank()) {
+                    showPenguUrlEditorDialog()
+                } else {
+                    onRefreshSource("pengu")
+                }
+            }
             item.id == "open_source_order" -> navigateTo(Page.SOURCE_ORDER)
             item.id.startsWith("src_order:") -> {
                 val key = item.id.removePrefix("src_order:")
@@ -1068,9 +1299,14 @@ class SettingsOverlay(
                     Page.SOURCE_XIAOMI -> settings.xiaomiRegion = code
                     Page.SOURCE_TCL -> settings.tclRegion = code
                     Page.SOURCE_IPTV_ORG -> settings.publicIptvRegion = code
+                    Page.SOURCE_CNC_CLOWN -> settings.clownIptvGenre = code
                     else -> Unit
                 }
-                onSourcesChanged()
+                if (regionPickerTarget == Page.SOURCE_CNC_CLOWN) {
+                    onRefreshSource("cnc")
+                } else {
+                    onSourcesChanged()
+                }
                 navigateTo(regionPickerTarget)
             }
             item.id == "toggle_src_iptvorg" -> {
@@ -1157,7 +1393,7 @@ class SettingsOverlay(
             item.id == "toggle_cnc_hide_unavailable" -> {
                 settings.cncHideUnavailable = !settings.cncHideUnavailable
                 onCncHideUnavailableChanged()
-                renderPage(Page.SOURCE_CNCVERSE, resetFocus = false)
+                renderPage(currentPage, resetFocus = false)
             }
             item.id == "toggle_src_zee" -> {
                 settings.zeeRepoEnabled = !settings.zeeRepoEnabled
@@ -1633,6 +1869,71 @@ class SettingsOverlay(
                 settings.cncVerseEnabled = true
                 renderPage(Page.SOURCE_CNCVERSE, resetFocus = false)
                 onRequestRefresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showPenguUrlEditorDialog() {
+        val input = EditText(context).apply {
+            setText(settings.penguManifestUrl)
+            hint = "https://pengu.uk/.../manifest.json or auth_token"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 2
+            maxLines = 4
+            setPadding(36, 24, 36, 24)
+        }
+        AlertDialog.Builder(context)
+            .setTitle("PenguPlay URL or Auth Token")
+            .setView(input)
+            .setPositiveButton("Save & Sync") { _, _ ->
+                val raw = input.text.toString().trim()
+                val normalized = PenguPlayRepository.normalizeBaseUrl(raw)
+                if (normalized.isNotEmpty()) {
+                    settings.penguManifestUrl = raw
+                    settings.penguEnabled = true
+                    renderPage(Page.SOURCE_PENGU, resetFocus = false)
+                    onRefreshSource("pengu")
+                }
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                settings.penguManifestUrl = ""
+                settings.penguEnabled = false
+                renderPage(Page.SOURCE_PENGU, resetFocus = false)
+                onSourcesChanged()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showImportJsonPasteDialog() {
+        val input = EditText(context).apply {
+            hint = "Paste exported LiveTV backup JSON here..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 5
+            maxLines = 10
+            setPadding(36, 24, 36, 24)
+        }
+        AlertDialog.Builder(context)
+            .setTitle("Paste Backup JSON")
+            .setView(input)
+            .setPositiveButton("Import") { _, _ ->
+                val res = settings.importBackupJson(input.text.toString())
+                res.onSuccess { summary ->
+                    AlertDialog.Builder(context)
+                        .setTitle("Backup Imported")
+                        .setMessage("Restored ${summary.settingsCount} settings, ${summary.favouritesCount} favourites, and ${summary.playlistsCount} playlists.")
+                        .setPositiveButton("OK", null)
+                        .show()
+                    renderPage(Page.BACKUP, resetFocus = false)
+                    onBackupRestored()
+                }.onFailure { err ->
+                    AlertDialog.Builder(context)
+                        .setTitle("Import Failed")
+                        .setMessage(err.message ?: "Invalid backup JSON.")
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()

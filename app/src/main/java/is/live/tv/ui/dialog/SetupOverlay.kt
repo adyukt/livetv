@@ -12,6 +12,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import `is`.live.tv.R
 import `is`.live.tv.data.jio.JioApiClient
+import `is`.live.tv.data.jio.PenguPlayRepository
 import `is`.live.tv.data.prefs.SettingsStore
 import `is`.live.tv.ui.AccentStyler
 import `is`.live.tv.ui.adapter.SimplePillAdapter
@@ -32,6 +33,7 @@ class SetupOverlay(
         SOURCES,
         JIO_LOGIN,
         MANIFEST,
+        PENGU_MANIFEST,
         LANGUAGES,
         SKIP_LANGUAGE,
         ACCENT
@@ -90,12 +92,17 @@ class SetupOverlay(
                 hide()
                 onLoginOnlyComplete()
             } else {
-                renderStep(if (settings.cncVerseEnabled) Step.MANIFEST else Step.LANGUAGES, resetFocus = true)
+                renderStep(nextStepAfterLogin(), resetFocus = true)
             }
         }
         btnSkipManifest.setOnClickListener {
             hideKeyboard()
-            renderStep(Step.LANGUAGES, resetFocus = true)
+            val next = if (currentStep == Step.MANIFEST && settings.penguEnabled) {
+                Step.PENGU_MANIFEST
+            } else {
+                Step.LANGUAGES
+            }
+            renderStep(next, resetFocus = true)
         }
         applyAccent(accentColor)
     }
@@ -149,6 +156,28 @@ class SetupOverlay(
         imm?.hideSoftInputFromWindow(rootView.windowToken, 0)
     }
 
+    private fun activeSteps(): List<Step> = buildList {
+        add(Step.SOURCES)
+        if (settings.jioTvEnabled && !settings.isJioLoggedIn) add(Step.JIO_LOGIN)
+        if (settings.cncVerseEnabled) add(Step.MANIFEST)
+        if (settings.penguEnabled) add(Step.PENGU_MANIFEST)
+        add(Step.LANGUAGES)
+        add(Step.SKIP_LANGUAGE)
+        add(Step.ACCENT)
+    }
+
+    private fun stepProgressLabel(step: Step): String {
+        val steps = activeSteps()
+        val idx = steps.indexOf(step).let { if (it >= 0) it + 1 else 1 }
+        return "STEP $idx OF ${steps.size}"
+    }
+
+    private fun nextStepAfterLogin(): Step = when {
+        settings.cncVerseEnabled -> Step.MANIFEST
+        settings.penguEnabled -> Step.PENGU_MANIFEST
+        else -> Step.LANGUAGES
+    }
+
     fun handleBack(): Boolean {
         if (!isVisible()) return false
         if (loginLoading) return true
@@ -176,8 +205,18 @@ class SetupOverlay(
                 }
                 return true
             }
+            Step.PENGU_MANIFEST -> {
+                val prev = when {
+                    settings.cncVerseEnabled -> Step.MANIFEST
+                    settings.jioTvEnabled && !settings.isJioLoggedIn -> Step.JIO_LOGIN
+                    else -> Step.SOURCES
+                }
+                renderStep(prev, resetFocus = true)
+                return true
+            }
             Step.LANGUAGES -> {
                 val prev = when {
+                    settings.penguEnabled -> Step.PENGU_MANIFEST
                     settings.cncVerseEnabled -> Step.MANIFEST
                     settings.jioTvEnabled && !settings.isJioLoggedIn -> Step.JIO_LOGIN
                     else -> Step.SOURCES
@@ -199,7 +238,7 @@ class SetupOverlay(
                 manifestInput.visibility = View.GONE
                 btnSkipManifest.visibility = View.GONE
                 recycler.visibility = View.VISIBLE
-                stepLabel.text = "STEP 1 OF 6"
+                stepLabel.text = stepProgressLabel(Step.SOURCES)
                 titleView.text = "Choose Content Sources"
                 subtitleView.text = "Enable the live TV sources you want to use. You can change these anytime in Settings."
                 btnBack.visibility = View.GONE
@@ -208,7 +247,8 @@ class SetupOverlay(
                 adapter.submitList(
                     listOf(
                         SimplePillItem("src:jio", "JioTV", "Official & EPG", checked = settings.jioTvEnabled),
-                        SimplePillItem("src:cnc", "CNCVerse Addon", "Community addon", checked = settings.cncVerseEnabled),
+                        SimplePillItem("src:cnc", "CNCVerse Addon", "JioTV+ & ClownIPTV", checked = settings.cncVerseEnabled),
+                        SimplePillItem("src:pengu", "PenguPlay Addon", "Own auth token", checked = settings.penguEnabled),
                         SimplePillItem("src:zee", "Zee Repository", "Zee & Sony feeds", checked = settings.zeeRepoEnabled),
                         SimplePillItem("src:samsung", "Samsung TV+", "Free FAST + guide", checked = settings.samsungTvEnabled),
                         SimplePillItem("src:xiaomi", "Xiaomi TV+ (Experimental)", "Direct API + EPG", checked = settings.xiaomiTvEnabled),
@@ -218,7 +258,7 @@ class SetupOverlay(
                 )
             }
             Step.JIO_LOGIN -> {
-                stepLabel.text = if (loginOnlyMode) "JIOTV SIGN IN" else "STEP 2 OF 6"
+                stepLabel.text = if (loginOnlyMode) "JIOTV SIGN IN" else stepProgressLabel(Step.JIO_LOGIN)
                 titleView.text = if (otpSent) "Enter JioTV OTP" else "Sign In to JioTV"
                 subtitleView.text = if (otpSent) {
                     "Enter the OTP sent to +91 ${mobileInput.text.toString().filter { it.isDigit() }.takeLast(10)}."
@@ -253,9 +293,30 @@ class SetupOverlay(
             }
             Step.MANIFEST -> {
                 loginContainer.visibility = View.GONE
-                stepLabel.text = "STEP 3 OF 6"
-                titleView.text = "Addon Manifest URL"
-                subtitleView.text = "Optional: add your CNCverse addon link for extra channels and fallback streams. You can skip this and configure it later in Settings."
+                stepLabel.text = stepProgressLabel(Step.MANIFEST)
+                titleView.text = "CNCVerse Manifest URL"
+                subtitleView.text = "Optional: add your CNCVerse addon link for JioTV+ and ClownIPTV channels. You can skip this and configure it later in Settings."
+                manifestInput.hint = "Copy your addon link from cncverse.dpdns.org"
+                manifestInput.setText(settings.manifestUrls.joinToString("\n"))
+                manifestInput.visibility = View.VISIBLE
+                btnSkipManifest.visibility = View.VISIBLE
+                recycler.visibility = View.GONE
+                btnBack.visibility = View.VISIBLE
+                btnBack.text = "Back"
+                btnNext.visibility = View.VISIBLE
+                btnNext.text = "Continue"
+                if (resetFocus) {
+                    manifestInput.post { manifestInput.requestFocus() }
+                }
+                return
+            }
+            Step.PENGU_MANIFEST -> {
+                loginContainer.visibility = View.GONE
+                stepLabel.text = stepProgressLabel(Step.PENGU_MANIFEST)
+                titleView.text = "PenguPlay URL or Auth Token"
+                subtitleView.text = "Optional: paste your PenguPlay manifest.json URL or auth token. Stored locally on this device only — you can skip and configure it later in Settings."
+                manifestInput.hint = "https://pengu.uk/.../manifest.json or auth_token"
+                manifestInput.setText(settings.penguManifestUrl)
                 manifestInput.visibility = View.VISIBLE
                 btnSkipManifest.visibility = View.VISIBLE
                 recycler.visibility = View.GONE
@@ -274,7 +335,7 @@ class SetupOverlay(
                 manifestInput.visibility = View.GONE
                 btnSkipManifest.visibility = View.GONE
                 recycler.visibility = View.VISIBLE
-                stepLabel.text = "STEP 4 OF 6"
+                stepLabel.text = stepProgressLabel(Step.LANGUAGES)
                 titleView.text = "Select Your Languages"
                 subtitleView.text = "Only channels in your selected languages will be enabled. You can change this anytime in Settings."
                 btnBack.visibility = View.VISIBLE
@@ -297,7 +358,7 @@ class SetupOverlay(
                 manifestInput.visibility = View.GONE
                 btnSkipManifest.visibility = View.GONE
                 recycler.visibility = View.VISIBLE
-                stepLabel.text = "STEP 5 OF 6"
+                stepLabel.text = stepProgressLabel(Step.SKIP_LANGUAGE)
                 titleView.text = "Skip Language Selection?"
                 subtitleView.text = "When enabled, selecting a category in TV Guide opens all your enabled channels directly without asking for a language first."
                 btnBack.visibility = View.VISIBLE
@@ -316,7 +377,7 @@ class SetupOverlay(
                 manifestInput.visibility = View.GONE
                 btnSkipManifest.visibility = View.GONE
                 recycler.visibility = View.VISIBLE
-                stepLabel.text = "STEP 6 OF 6"
+                stepLabel.text = stepProgressLabel(Step.ACCENT)
                 titleView.text = "Choose Accent Color"
                 subtitleView.text = "Pick your highlight color for menus and buttons. You can change this anytime in Settings."
                 btnBack.visibility = View.VISIBLE
@@ -349,6 +410,10 @@ class SetupOverlay(
             }
             item.id == "src:cnc" -> {
                 settings.cncVerseEnabled = !settings.cncVerseEnabled
+                renderStep(Step.SOURCES, resetFocus = false)
+            }
+            item.id == "src:pengu" -> {
+                settings.penguEnabled = !settings.penguEnabled
                 renderStep(Step.SOURCES, resetFocus = false)
             }
             item.id == "src:zee" -> {
@@ -404,8 +469,9 @@ class SetupOverlay(
     private fun advanceFromStep() {
         when (currentStep) {
             Step.SOURCES -> {
-                val anyEnabled = settings.jioTvEnabled || settings.cncVerseEnabled || settings.zeeRepoEnabled ||
-                    settings.samsungTvEnabled || settings.xiaomiTvEnabled || settings.tclTvEnabled || settings.publicIptvEnabled
+                val anyEnabled = settings.jioTvEnabled || settings.cncVerseEnabled || settings.penguEnabled ||
+                    settings.zeeRepoEnabled || settings.samsungTvEnabled || settings.xiaomiTvEnabled ||
+                    settings.tclTvEnabled || settings.publicIptvEnabled
                 if (!anyEnabled) {
                     onToast("Enable at least one source")
                     return
@@ -413,6 +479,7 @@ class SetupOverlay(
                 val next = when {
                     settings.jioTvEnabled && !settings.isJioLoggedIn -> Step.JIO_LOGIN
                     settings.cncVerseEnabled -> Step.MANIFEST
+                    settings.penguEnabled -> Step.PENGU_MANIFEST
                     else -> Step.LANGUAGES
                 }
                 renderStep(next, resetFocus = true)
@@ -425,6 +492,19 @@ class SetupOverlay(
                 if (urls.isNotEmpty()) {
                     settings.manifestUrls = urls
                     settings.cncVerseEnabled = true
+                }
+                renderStep(if (settings.penguEnabled) Step.PENGU_MANIFEST else Step.LANGUAGES, resetFocus = true)
+            }
+            Step.PENGU_MANIFEST -> {
+                val raw = manifestInput.text.toString().trim()
+                if (raw.isNotEmpty()) {
+                    val normalized = PenguPlayRepository.normalizeBaseUrl(raw)
+                    if (normalized.isEmpty()) {
+                        onToast("Enter a valid PenguPlay URL or auth token")
+                        return
+                    }
+                    settings.penguManifestUrl = raw
+                    settings.penguEnabled = true
                 }
                 renderStep(Step.LANGUAGES, resetFocus = true)
             }
@@ -490,7 +570,7 @@ class SetupOverlay(
                             hide()
                             onLoginOnlyComplete()
                         } else {
-                            renderStep(if (settings.cncVerseEnabled) Step.MANIFEST else Step.LANGUAGES, resetFocus = true)
+                            renderStep(nextStepAfterLogin(), resetFocus = true)
                         }
                     }.onFailure { err ->
                         showLoginError(err.message ?: "Invalid OTP")

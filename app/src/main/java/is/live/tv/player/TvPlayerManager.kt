@@ -40,6 +40,7 @@ import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.jio.JioSessionExpiredException
 import `is`.live.tv.data.jio.JioStreamData
 import `is`.live.tv.data.jio.FastUrlMacroReplacer
+import `is`.live.tv.data.jio.PenguPlayRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.XiaomiTvPlusRepository
 import `is`.live.tv.data.jio.ZeeRepository
@@ -72,7 +73,9 @@ class TvPlayerManager(
     initialBufferPreset: BufferPreset = BufferPreset.BALANCED,
     initialUseTextureView: Boolean = false,
     private val settingsStore: SettingsStore? = null,
-    private val isCncAvailable: () -> Boolean = { true }
+    private val isCncAvailable: () -> Boolean = { true },
+    private val isClownAvailable: () -> Boolean = { true },
+    private val isPenguAvailable: () -> Boolean = { true }
 ) {
 
     interface Listener {
@@ -503,7 +506,15 @@ class TvPlayerManager(
         listener.onCueLinesChanged(emptyList())
 
         val effectiveLangOrder = buildEffectiveAudioLanguageOrder(preferredLanguageName, preferredLanguageOrder)
-        val cncEnabled = (settingsStore?.cncVerseEnabled ?: true) && isCncAvailable() && !channel.isCustomPlaylist
+        val cncEnabled = (settingsStore?.cncVerseEnabled ?: true) &&
+            (settingsStore?.cncJioEnabled ?: true) &&
+            isCncAvailable() &&
+            !channel.isCustomPlaylist
+        val clownEnabled = (settingsStore?.cncVerseEnabled ?: true) &&
+            (settingsStore?.clownIptvEnabled ?: true) &&
+            isClownAvailable() &&
+            !channel.isCustomPlaylist
+        val penguEnabled = (settingsStore?.penguEnabled ?: false) && isPenguAvailable()
         val order = settingsStore?.sourceOrder ?: SettingsStore.DEFAULT_SOURCE_ORDER
         val gen = session.startNewTune(
             channel,
@@ -533,12 +544,14 @@ class TvPlayerManager(
             notInPlanIds = settingsStore?.notInPlanChannels.orEmpty(),
             isJioLoggedIn = settingsStore?.isJioLoggedIn ?: false,
             jioEnabled = settingsStore?.jioTvEnabled ?: true,
-            cncEnabled = (settingsStore?.cncVerseEnabled ?: true) && isCncAvailable(),
+            cncEnabled = cncEnabled,
+            clownEnabled = clownEnabled,
             zeeEnabled = settingsStore?.zeeRepoEnabled ?: true,
             samsungEnabled = settingsStore?.samsungTvEnabled ?: true,
             xiaomiEnabled = settingsStore?.xiaomiTvEnabled ?: true,
             tclEnabled = settingsStore?.tclTvEnabled ?: true,
             iptvOrgEnabled = settingsStore?.publicIptvEnabled ?: false,
+            penguEnabled = penguEnabled,
             streamPreference = settingsStore?.streamPreference ?: StreamPreference.DASH_FIRST,
             preferredLanguageName = preferredLanguageName,
             explicitSourceIndex = explicitSourceIndex,
@@ -875,6 +888,7 @@ class TvPlayerManager(
             when (cand) {
                 is PlaybackCandidate.JioAuthLazy -> resolveJioLazyCandidateAsync(gen, cand)
                 is PlaybackCandidate.ZeeAuthLazy -> resolveZeeLazyCandidateAsync(gen, cand)
+                is PlaybackCandidate.PenguAuthLazy -> resolvePenguLazyCandidateAsync(gen, cand)
                 is PlaybackCandidate.DirectHls -> {
                     activeJioChannelIdForRefresh = null
                     cancelTokenRefresh()
@@ -970,7 +984,8 @@ class TvPlayerManager(
                             is PlaybackCandidate.DirectHls -> c.copy(sourceIndex = freshSrcIdx)
                             is PlaybackCandidate.BridgeProxyHls -> c.copy(sourceIndex = freshSrcIdx)
                             is PlaybackCandidate.JioAuthLazy,
-                            is PlaybackCandidate.ZeeAuthLazy -> c
+                            is PlaybackCandidate.ZeeAuthLazy,
+                            is PlaybackCandidate.PenguAuthLazy -> c
                         }
                         if (fresh.wildcardToken.isNotBlank()) {
                             StreamResolver.applyHdneaTokenToCandidate(withIdx, fresh.wildcardToken)
@@ -1049,6 +1064,54 @@ class TvPlayerManager(
                     cand
                 }
                 prepareCandidate(updated)
+            }
+        }
+    }
+
+    private fun resolvePenguLazyCandidateAsync(gen: Long, lazy: PlaybackCandidate.PenguAuthLazy) {
+        val store = settingsStore
+        if (store != null && (!store.penguEnabled || !isPenguAvailable())) {
+            tryNextCandidateOrFallback(gen)
+            return
+        }
+        listener.onPlaybackStateChanged(isBuffering = true, isPlaying = false)
+        listener.onSourceInfoChanged("PenguPlay · Connecting...")
+        currentFallbackFuture = ioExecutor.submit {
+            val urls = PenguPlayRepository.resolveStreamUrls(lazy.addonBase, lazy.penguId)
+            mainHandler.post {
+                if (!session.isActiveGeneration(gen)) return@post
+                if (urls.isEmpty()) {
+                    tryNextCandidateOrFallback(gen)
+                    return@post
+                }
+                activeJioChannelIdForRefresh = null
+                cancelTokenRefresh()
+                // Queue any extra mirror URLs from this PenguPlay ID for automatic failover
+                // before moving on to the next alternate StreamSource.
+                if (urls.size > 1) {
+                    val insertPos = (candidateIndex + 1).coerceIn(0, candidates.size)
+                    val extras = urls.drop(1).map { extraUrl ->
+                        PlaybackCandidate.DirectHls(
+                            url = extraUrl,
+                            userAgent = "LiveTV/1.0 (AndroidTV)",
+                            cookie = "",
+                            headers = emptyMap(),
+                            sourceIndex = lazy.sourceIndex,
+                            provider = lazy.provider
+                        )
+                    }
+                    candidates.addAll(insertPos, extras)
+                }
+                prepareCandidate(
+                    PlaybackCandidate.DirectHls(
+                        url = urls.first(),
+                        userAgent = "LiveTV/1.0 (AndroidTV)",
+                        cookie = "",
+                        headers = emptyMap(),
+                        sourceIndex = lazy.sourceIndex,
+                        provider = lazy.provider
+                    )
+                )
             }
         }
     }
@@ -1272,6 +1335,7 @@ class TvPlayerManager(
             is PlaybackCandidate.BridgeProxyHls -> "HLS Proxy"
             is PlaybackCandidate.JioAuthLazy -> "JioTV"
             is PlaybackCandidate.ZeeAuthLazy -> "ZeeRepo"
+            is PlaybackCandidate.PenguAuthLazy -> "PenguPlay"
         }
         listener.onSourceInfoChanged("${cand.provider} · $formatTag")
 
@@ -1342,7 +1406,8 @@ class TvPlayerManager(
             is PlaybackCandidate.DirectHls,
             is PlaybackCandidate.BridgeProxyHls,
             is PlaybackCandidate.JioAuthLazy,
-            is PlaybackCandidate.ZeeAuthLazy -> {
+            is PlaybackCandidate.ZeeAuthLazy,
+            is PlaybackCandidate.PenguAuthLazy -> {
                 HlsMediaSource.Factory(dataSourceFactory)
                     .setLoadErrorHandlingPolicy(loadErrorPolicy)
                     .setAllowChunklessPreparation(true)

@@ -21,7 +21,8 @@ data class StreamSource(
     val streams: List<RawStreamSpec>,
     val jioChannelId: String = "",
     val languageTag: String = "",
-    val isCatchup: Boolean = false
+    val isCatchup: Boolean = false,
+    val sourceLabel: String = ""
 )
 
 data class Channel(
@@ -158,6 +159,7 @@ enum class SubtitleEdgeStyle(val label: String) {
 }
 
 enum class ChannelNumbering(val label: String) {
+    DEFAULT("Default (Category · Language)"),
     JIO_ID("JioTV ID"),
     JIO_STB("Jio STB Number"),
     TATA_PLAY("Tata Play Number");
@@ -165,7 +167,7 @@ enum class ChannelNumbering(val label: String) {
     companion object {
         fun fromName(name: String?, legacyUseStb: Boolean = false): ChannelNumbering =
             entries.firstOrNull { it.name == name }
-                ?: if (legacyUseStb) JIO_STB else JIO_ID
+                ?: if (legacyUseStb) JIO_STB else DEFAULT
     }
 }
 

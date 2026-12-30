@@ -74,6 +74,43 @@ class CatalogRepositoryTest {
     }
 
     @Test
+    fun paginates_clowniptv_india_and_skips_maintenance_placeholder() {
+        val base = "https://example.org/u/tok"
+        val manifest = """{"catalogs":[
+            {"type":"tv","id":"cnc_JioTvPlus_tv"},
+            {"type":"tv","id":"cnc_ClownIPTV_tv"}
+        ]}"""
+        val idMaint = cncId("JioTvPlus", """[{"url":"https://fallback-bpk.pages.dev/DOWN.mp4","title":"MAINTENANCE - CONTACT ADMIN","nation":"MARVEL"}]""")
+        val page0Metas = (0 until 60).joinToString(",") { i ->
+            val id = cncId("ClownIPTV", """[{"url":"https://sxcce.dpdns.org/live/$i.m3u8","title":"IN| TESTCH $i FHD"}]""")
+            val name = if (i == 0) "ASIA-IN| STAR SPORTS 1 HINDI FHD" else "IN| AAJ TAK $i HD"
+            """{"id":"$id","type":"tv","name":"$name"}"""
+        }
+        val idPage1 = cncId("ClownIPTV", """[{"url":"https://sxcce.dpdns.org/live/999.m3u8","title":"IN| COLORS FHD"}]""")
+        val repo = CatalogRepository(
+            cacheFile = tempFolder.newFile("clown_cache.json"),
+            classifier = classifier,
+            fetcher = fakeFetcher(
+                mapOf(
+                    "$base/manifest.json" to Result.success(manifest),
+                    "$base/catalog/tv/cnc_JioTvPlus_tv.json" to Result.success("""{"metas":[{"id":"$idMaint","name":"MAINTENANCE - CONTACT ADMIN"}]}"""),
+                    "$base/catalog/tv/cnc_ClownIPTV_tv/genre=India.json" to Result.success("""{"metas":[$page0Metas]}"""),
+                    "$base/catalog/tv/cnc_ClownIPTV_tv/genre=India&skip=20.json" to Result.success("""{"metas":[{"id":"$idPage1","name":"IN| COLORS FHD"}]}""")
+                )
+            )
+        )
+        val channels = repo.refreshFromManifests(listOf("$base/manifest.json"), clownGenre = "India").getOrThrow()
+        assertEquals(61, channels.size)
+        assertTrue(channels.none { it.name.contains("MAINTENANCE", ignoreCase = true) })
+        val ss1 = channels.first { it.name == "Star Sports 1 Hindi HD" }
+        assertEquals("Sports", ss1.category)
+        assertEquals("FHD · Asia", ss1.sources[0].sourceLabel)
+        val colors = channels.first { it.name == "Colors HD" }
+        assertEquals("Entertainment", colors.category)
+        assertEquals("Hindi", colors.languages.first())
+    }
+
+    @Test
     fun keeps_hd_and_sd_channels_separate_when_merging() {
         val base = "https://example.org/u/tok"
         val manifest = """{"catalogs":[{"type":"tv","id":"cat_jtv"}]}"""
