@@ -61,6 +61,7 @@ import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannel
 import `is`.live.tv.data.jio.JioClock
 import `is`.live.tv.data.jio.JioTokenRefreshScheduler
+import `is`.live.tv.data.jio.JioTvPlusCatalog
 import `is`.live.tv.data.jio.PenguPlayRepository
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
@@ -70,7 +71,6 @@ import `is`.live.tv.data.jio.ZeeRepository
 import `is`.live.tv.data.lang.LanguageClassifier
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.Channel
-import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.FilterMode
 import `is`.live.tv.data.prefs.SettingsStore
 import `is`.live.tv.data.repo.CatalogRepository
@@ -1726,7 +1726,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         effectivePenguOn: Boolean
     ): String {
         val sb = StringBuilder(256)
-        sb.append("v=8")
+        sb.append("v=11")
         sb.append("|cnc=").append(settings.cncVerseEnabled).append('/').append(effectiveCncJioOn)
         sb.append("|clown=").append(settings.clownIptvEnabled).append('/').append(effectiveClownOn)
             .append('/').append(settings.clownIptvGenre)
@@ -1741,11 +1741,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         sb.append("|pengu=").append(settings.penguEnabled).append('/').append(effectivePenguOn)
             .append('/').append(settings.penguInclude24x7)
             .append('/').append(settings.penguManifestUrl.hashCode())
-        val numMode = settings.channelNumbering
-        sb.append("|num=").append(numMode.name)
-        if (numMode == ChannelNumbering.TATA_PLAY) {
-            sb.append('/').append(tataPlayNumberMap.size)
-        }
+        sb.append("|onlyJio=").append(settings.onlyJioTvMode)
+        val jplusCount = JioTvPlusCatalog.getCachedOrLoad(this).entries.size
+        sb.append("|jplus=").append(jplusCount)
         val activePl = settings.customPlaylists.filter { it.enabled }
             .joinToString(",") { "${it.id}=${it.url}" }
         sb.append("|pl=").append(activePl.hashCode())
@@ -1789,11 +1787,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val penguOn = settings.penguEnabled && settings.penguManifestUrl.isNotBlank()
         val penguUrl = settings.penguManifestUrl
         val pengu24x7 = settings.penguInclude24x7
-        val numbering = settings.channelNumbering
-        val useStb = numbering == ChannelNumbering.JIO_STB
-        val useDefaultNum = numbering == ChannelNumbering.DEFAULT
-        val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
-        val numMapFile = stableNumberMapFile(numbering)
+        val onlyJioMode = settings.onlyJioTvMode
         val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn || penguOn
         epgRepository.setEnabledSources(
             indianXmltv = indianXmltv,
@@ -1812,8 +1806,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val hideUnavailablePengu = settings.penguHideUnavailable
         val cncJioOn = settings.cncVerseEnabled && settings.cncJioEnabled
         val clownOn = settings.cncVerseEnabled && settings.clownIptvEnabled
-        val schemaReady = settings.catalogSchemaVersion >= 7
+        val schemaReady = settings.catalogSchemaVersion >= 8
         bgExecutor.execute {
+            val jioPlusCatalog = JioTvPlusCatalog.getCachedOrLoad(this)
+            maybeRefreshJioTvPlusCatalogAsync()
             val effectiveCncOn = cncJioOn && (!hideUnavailableCnc || cncReachable != false)
             val effectiveClownOn = clownOn && (!hideUnavailableClown || clownReachable != false)
             val effectivePenguOn = penguOn && (!hideUnavailablePengu || penguReachable != false)
@@ -2005,10 +2001,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 zeeEnabled = includeZee,
                 hideNotInPlan = settings.hideNotInPlan,
                 extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + activePenguChannels + customChannels,
-                useStbNumbers = useStb,
-                numberMapFile = numMapFile,
-                tataPlayNumbers = tpMap,
-                useDefaultNumbering = useDefaultNum
+                jioTvPlusCatalog = jioPlusCatalog,
+                onlyJioTvMode = onlyJioMode
             )
             if (combined.isNotEmpty()) {
                 repository.saveMergedSnapshot(
@@ -2035,7 +2029,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                         runCatching { ZeeRepository.fetchLiveTokens(filesDir) }
                     }
                 }
-                val needsSchemaUpdate = settings.catalogSchemaVersion < 7
+                val needsSchemaUpdate = settings.catalogSchemaVersion < 8
                 val needsRefresh = needsSchemaUpdate || missingEnabledCache || CatalogRepository.shouldRefresh(
                     nowMs = System.currentTimeMillis(),
                     lastSyncMs = settings.lastSyncMs,
@@ -2071,11 +2065,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val penguOn = settings.penguEnabled && settings.penguManifestUrl.isNotBlank()
         val penguUrl = settings.penguManifestUrl
         val pengu24x7 = settings.penguInclude24x7
-        val numbering = settings.channelNumbering
-        val useStb = numbering == ChannelNumbering.JIO_STB
-        val useDefaultNum = numbering == ChannelNumbering.DEFAULT
-        val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
-        val numMapFile = stableNumberMapFile(numbering)
+        val onlyJioMode = settings.onlyJioTvMode
         val indianXmltv = settings.jioTvEnabled || settings.cncVerseEnabled || includeZee || iptvOrgOn || penguOn
         epgRepository.setEnabledSources(
             indianXmltv = indianXmltv,
@@ -2091,6 +2081,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val cncJioOn = settings.cncVerseEnabled && settings.cncJioEnabled
         val clownOn = settings.cncVerseEnabled && settings.clownIptvEnabled
         bgExecutor.execute {
+            val jioPlusCatalog = JioTvPlusCatalog.getCachedOrLoad(this)
             val pool = Executors.newFixedThreadPool(4)
             val cachedCnc: List<Channel>
             val cachedJio: List<JioChannel>
@@ -2205,10 +2196,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 zeeEnabled = includeZee,
                 hideNotInPlan = settings.hideNotInPlan,
                 extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + activePenguChannels + customChannels,
-                useStbNumbers = useStb,
-                numberMapFile = numMapFile,
-                tataPlayNumbers = tpMap,
-                useDefaultNumbering = useDefaultNum
+                jioTvPlusCatalog = jioPlusCatalog,
+                onlyJioTvMode = onlyJioMode
             )
             if (combined.isNotEmpty()) {
                 repository.saveMergedSnapshot(
@@ -2254,15 +2243,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val penguOn = settings.penguEnabled && settings.penguManifestUrl.isNotBlank()
         val penguUrl = settings.penguManifestUrl
         val pengu24x7 = settings.penguInclude24x7
-        val numbering = settings.channelNumbering
-        val useStb = numbering == ChannelNumbering.JIO_STB
-        val useDefaultNum = numbering == ChannelNumbering.DEFAULT
-        val tpMap = if (numbering == ChannelNumbering.TATA_PLAY) tataPlayNumberMap else emptyMap()
-        val numMapFile = stableNumberMapFile(numbering)
+        val onlyJioMode = settings.onlyJioTvMode
         val shouldRefreshCnc = cncOn && urls.isNotEmpty() && (
             forceAll || forceSource == "cnc" ||
                 !File(filesDir, "catalog_cache.json").exists() ||
-                settings.catalogSchemaVersion < 7 ||
+                settings.catalogSchemaVersion < 8 ||
                 CatalogRepository.shouldRefresh(
                     nowMs = System.currentTimeMillis(),
                     lastSyncMs = settings.lastSyncMs,
@@ -2279,6 +2264,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val forceTcl = forceAll || forceSource == "tcl"
         val forceIptvOrg = forceAll || forceSource == "iptvorg"
         val forcePengu = forceAll || forceSource == "pengu"
+        val forceJioPlus = forceAll || forceSource == "jiotvplus"
         val forceCustom = forceAll || forceSource == "custom"
         val indianXmltv = jioOn || cncOn || zeeOn || iptvOrgOn || penguOn
         epgRepository.setEnabledSources(
@@ -2328,6 +2314,13 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 })
 
                 val cncRes = cncFuture.get()
+                val jioPlusCatalog = if (forceJioPlus || JioTvPlusCatalog.shouldRefresh(System.currentTimeMillis(), settings.jioTvPlusCatalogRefreshMs)) {
+                    JioTvPlusCatalog.refreshFromApi(filesDir)?.also {
+                        settings.jioTvPlusCatalogRefreshMs = System.currentTimeMillis()
+                    } ?: JioTvPlusCatalog.getCachedOrLoad(this)
+                } else {
+                    JioTvPlusCatalog.getCachedOrLoad(this)
+                }
                 val cncChannels = if (cncJioOn || clownOn) (cncRes.getOrNull() ?: repository.loadCachedCatalogs()) else emptyList()
                 if (cncJioOn && hideUnavailableCnc && (forceAll || shouldRefreshCnc)) {
                     scheduleCncHealthProbe(cncChannels, force = forceAll)
@@ -2364,10 +2357,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     zeeEnabled = zeeOn,
                     hideNotInPlan = hideNip,
                     extraChannels = samsungChannels + xiaomiChannels + tclChannels + iptvOrgChannels + activePenguChannels + customChannels,
-                    useStbNumbers = useStb,
-                    numberMapFile = numMapFile,
-                    tataPlayNumbers = tpMap,
-                    useDefaultNumbering = useDefaultNum
+                    jioTvPlusCatalog = jioPlusCatalog,
+                    onlyJioTvMode = onlyJioMode
                 )
                 if (combined.isNotEmpty()) {
                     repository.saveMergedSnapshot(
@@ -2385,7 +2376,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     if (forceAll || shouldRefreshCnc || settings.lastSyncMs == 0L) {
                         settings.lastSyncMs = System.currentTimeMillis()
                     }
-                    settings.catalogSchemaVersion = 7
+                    settings.catalogSchemaVersion = 8
                     applyLoadedChannels(combined, autoTuneIfIdle = currentChannel == null)
                     settingsOverlay.refreshValuesIfVisible()
                     if (combined.isNotEmpty()) {
@@ -4306,32 +4297,17 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         else String.format(Locale.US, "%02d:%02d", m, s)
     }
 
-    private val tataPlayNumberMap: Map<String, Int> by lazy {
-        try {
-            val raw = assets.open("tataplay_numbers.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val obj = org.json.JSONObject(raw)
-            val map = HashMap<String, Int>(obj.length())
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val v = obj.optInt(k, 0)
-                if (v in 1..9999) map[k] = v
+    private fun maybeRefreshJioTvPlusCatalogAsync() {
+        val now = System.currentTimeMillis()
+        if (!JioTvPlusCatalog.shouldRefresh(now, settings.jioTvPlusCatalogRefreshMs)) return
+        bgExecutor.execute {
+            val refreshed = JioTvPlusCatalog.refreshFromApi(filesDir)
+            if (refreshed != null) {
+                settings.jioTvPlusCatalogRefreshMs = System.currentTimeMillis()
+                mainHandler.post { reloadCatalogsQuick(forcePlaylistsNetwork = false) }
             }
-            map
-        } catch (_: Exception) {
-            emptyMap()
         }
     }
-
-    private fun stableNumberMapFile(mode: ChannelNumbering): File = File(
-        filesDir,
-        when (mode) {
-            ChannelNumbering.DEFAULT -> "stable_channel_numbers_default.json"
-            ChannelNumbering.JIO_ID -> "stable_channel_numbers.json"
-            ChannelNumbering.JIO_STB -> "stable_channel_numbers_stb.json"
-            ChannelNumbering.TATA_PLAY -> "stable_channel_numbers_tataplay.json"
-        }
-    )
 
     override fun onNeedsCatalogRefresh() {
         val now = System.currentTimeMillis()

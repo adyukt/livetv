@@ -5,8 +5,6 @@ import `is`.live.tv.data.lang.LanguageClassifier
 import `is`.live.tv.data.model.Channel
 import `is`.live.tv.data.model.StreamSource
 import `is`.live.tv.data.repo.CatalogRepository
-import org.json.JSONObject
-import java.io.File
 
 object ChannelCatalogMerger {
     const val PROVIDER_JIO = "JioTV"
@@ -115,8 +113,52 @@ object ChannelCatalogMerger {
         "goodnewstv" to "goodnewstoday",
         "ndtv247" to "ndtv24x7",
         "dilliaajtakk" to "dilliaajtak",
-        "divyavanitv" to "divyavani"
+        "divyavanitv" to "divyavani",
+        "discoveryid" to "investigationdiscovery",
+        "discoveryidhd" to "investigationdiscoveryhd",
+        "colorsbengali" to "colorsbangla",
+        "colorsbengalihd" to "colorsbanglahd",
+        "pogokids" to "pogo",
+        "republicnews" to "republictv",
+        "puthiyathalimurai" to "puthiyathalaimurai",
+        "lokshahinews" to "lokshahimarathi",
+        "zeedelhiharyana" to "zeedelhincrharyana",
+        "zeenewsmpchhattisgarh" to "zeemadhyapradeshchhattisgarh",
+        "zeenewsmp" to "zeemadhyapradeshchhattisgarh",
+        "zeempchhattisgarh" to "zeemadhyapradeshchhattisgarh",
+        "zeemp" to "zeemadhyapradeshchhattisgarh",
+        "zeenewsup" to "zeeuttarpradeshuttarakhand",
+        "zeenewsbihar" to "zeebiharjharkhand",
+        "history18" to "historytv18",
+        "history18hd" to "historytv18hd",
+        "history" to "historytv18",
+        "historyhd" to "historytv18hd",
+        "historytv" to "historytv18",
+        "historytvhd" to "historytv18hd",
+        "sonymaxuk" to "sonymax",
+        "sonymaxhduk" to "sonymaxhd",
+        "sonymax2hduk" to "sonymax2hd",
+        "sonytvuk" to "sonytv",
+        "sonytvhduk" to "sonytvhd",
+        "sonysabuk" to "sonysab",
+        "sonysabhduk" to "sonysabhd",
+        "colorsuk" to "colors",
+        "colorshduk" to "colorshd",
+        "colorsrishteyuk" to "colorsrishtey",
+        "colorsrishteytv" to "colorsrishtey",
+        "colorsrishteytvhd" to "colorsrishteyhd",
+        "zeetvuk" to "zeetv",
+        "zeetvhduk" to "zeetvhd",
+        "zeecinemauk" to "zeecinema",
+        "zeecinemahduk" to "zeecinemahd",
+        "aajtakuk" to "aajtak",
+        "abpnewsuk" to "abpnews",
+        "ndtvuk" to "ndtv24x7",
+        "b4umoviesuk" to "b4umovies",
+        "starvijayindia" to "starvijay"
     )
+
+    private val TRAILING_FEED_SUFFIX_REGEX = Regex("(?:uk|eu|us)$")
 
     fun canonicalKey(name: String): String {
         var k = ChannelClassifier.cleanSourceTitle(name)
@@ -130,6 +172,12 @@ object ChannelCatalogMerger {
             .replace("mh1", "mhone")
             .removeSuffix("stb")
             .removeSuffix("digital")
+        if (k !in CANONICAL_ALIASES && k !in setOf("news18upuk", "newsstateupuk", "news18upanduk", "newsstateupanduk")) {
+            val stripped = k.replace(TRAILING_FEED_SUFFIX_REGEX, "")
+            if (stripped.length >= 4 && !stripped.endsWith("up")) {
+                k = stripped
+            }
+        }
         return CANONICAL_ALIASES[k] ?: k
     }
 
@@ -143,10 +191,87 @@ object ChannelCatalogMerger {
         return null
     }
 
-    private fun preferredNumberFor(jch: JioChannel, useStbNumbers: Boolean): Int =
-        if (useStbNumbers && jch.stbNumber in 1..9999) jch.stbNumber
-        else if (jch.channelNumber in 1..9999) jch.channelNumber
-        else 0
+    private val EXTRA_CATEGORY_ORDER: List<String> = listOf(
+        "Entertainment",
+        "News",
+        "Movies",
+        "Sports",
+        "Kids",
+        "Music",
+        "Infotainment",
+        "Lifestyle",
+        "Devotional",
+        "Educational",
+        "Business",
+        "Comedy",
+        "Shopping"
+    )
+
+    private val EXTRA_LANGUAGE_ORDER: List<String> = listOf(
+        "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada",
+        "Bengali", "Marathi", "Gujarati", "Punjabi", "Odia", "Bhojpuri",
+        "Assamese", "Urdu", "Chhattisgarhi", "Haryanvi", "Nepali", "French",
+        "Japanese", "Korean"
+    )
+
+    private val QUALITY_SUFFIX_REGEX = Regex("\\s+(?:4k|uhd|fhd|hd\\+?|sd)\\s*$", RegexOption.IGNORE_CASE)
+
+    private fun extraBaseFamilyKey(name: String): String =
+        name.trim().replace(QUALITY_SUFFIX_REGEX, "").trim()
+            .lowercase().replace("&", "and").replace(ALNUM_REGEX, "")
+            .ifEmpty { name.lowercase().replace(ALNUM_REGEX, "") }
+
+    private fun extraQualityRank(ch: Channel): Int {
+        val n = ch.name.trim().uppercase()
+        return when {
+            n.endsWith(" SD") -> 0
+            !ch.isHd && !n.endsWith(" HD") && !n.endsWith(" HD+") && !n.endsWith(" FHD") && !n.endsWith(" UHD") && !n.endsWith(" 4K") -> 0
+            n.endsWith(" HD") -> 1
+            n.endsWith(" HD+") -> 2
+            n.endsWith(" FHD") -> 3
+            n.endsWith(" UHD") || n.endsWith(" 4K") -> 4
+            else -> 1
+        }
+    }
+
+    private fun extraCategoryRank(cat: String): Pair<Int, String> {
+        val trimmed = cat.trim()
+        if (trimmed.equals("Others", ignoreCase = true) || trimmed.isEmpty()) return 200 to "Others"
+        val idx = EXTRA_CATEGORY_ORDER.indexOfFirst { it.equals(trimmed, ignoreCase = true) }
+        return if (idx >= 0) idx to trimmed else 100 to trimmed.lowercase()
+    }
+
+    private fun extraLanguageRank(langs: List<String>): Pair<Int, String> {
+        val primary = langs.firstOrNull { it.isNotBlank() && !it.equals("Others", ignoreCase = true) }
+            ?: return 200 to "Others"
+        val idx = EXTRA_LANGUAGE_ORDER.indexOfFirst { it.equals(primary, ignoreCase = true) }
+        return if (idx >= 0) idx to primary else 100 to primary.lowercase()
+    }
+
+    private fun assignExtraNumbers(channels: List<Channel>, startNumber: Int): List<Channel> {
+        if (channels.isEmpty()) return emptyList()
+        data class GroupKey(val catRank: Pair<Int, String>, val langRank: Pair<Int, String>, val baseKey: String)
+        val grouped = LinkedHashMap<GroupKey, MutableList<Channel>>(channels.size)
+        for (ch in channels) {
+            val gk = GroupKey(extraCategoryRank(ch.category), extraLanguageRank(ch.languages), extraBaseFamilyKey(ch.name))
+            grouped.getOrPut(gk) { ArrayList(2) }.add(ch)
+        }
+        val sortedGroups = grouped.entries.sortedWith(
+            compareBy<Map.Entry<GroupKey, MutableList<Channel>>> { it.key.catRank.first }
+                .thenBy { it.key.catRank.second }
+                .thenBy { it.key.langRank.first }
+                .thenBy { it.key.langRank.second }
+                .thenBy { it.key.baseKey }
+        )
+        val out = ArrayList<Channel>(channels.size)
+        var num = startNumber
+        for ((_, members) in sortedGroups) {
+            for (ch in members.sortedWith(compareBy<Channel> { extraQualityRank(it) }.thenBy { it.name.lowercase() })) {
+                out.add(ch.copy(number = num++))
+            }
+        }
+        return out
+    }
 
     fun merge(
         cncChannels: List<Channel>,
@@ -160,10 +285,8 @@ object ChannelCatalogMerger {
         hideNotInPlan: Boolean = false,
         zeeFreshChecker: (String) -> Boolean = ZeeRepository::hasFreshStream,
         extraChannels: List<Channel> = emptyList(),
-        useStbNumbers: Boolean = false,
-        numberMapFile: File? = null,
-        tataPlayNumbers: Map<String, Int> = emptyMap(),
-        useDefaultNumbering: Boolean = false
+        jioTvPlusCatalog: JioTvPlusCatalog = JioTvPlusCatalog.EMPTY,
+        onlyJioTvMode: Boolean = false
     ): List<Channel> {
         val activeCnc = if (cncEnabled || clownEnabled) {
             cncChannels.mapNotNull { ch ->
@@ -258,7 +381,7 @@ object ChannelCatalogMerger {
                     ?: byKey[canonKey]?.let { canonKey }
                     ?: jioSlug?.let { keyBySlug[it] }
 
-                val jioPrefNum = preferredNumberFor(jch, useStbNumbers)
+                val jioPrefNum = jch.channelNumber.takeIf { it in 1..9999 } ?: 0
                 val existing = matchedKey?.let { byKey[it] }
                 if (existing != null) {
                     val existingClean = existing.sources.filterNot {
@@ -328,9 +451,8 @@ object ChannelCatalogMerger {
             }
         }
 
-        // Ensure zero ZeeRepo sources leak when ZeeRepo is disabled, refine categories/languages
-        // before collapsing dub families so Tata Play / Default / stable numbering matches collapsed names.
-        val preCollapsed = byKey.values.map { ch ->
+        // Ensure zero ZeeRepo sources leak when ZeeRepo is disabled, and refine categories/languages.
+        val sanitized = byKey.values.map { ch ->
             val sanitizedSources = if (!zeeEnabled) ch.sources.filterNot { it.provider == PROVIDER_ZEE } else ch.sources
             ch.copy(
                 sources = sanitizedSources,
@@ -338,76 +460,85 @@ object ChannelCatalogMerger {
                 languages = ChannelClassifier.refineLanguages(ch.name, ch.category, ch.languages)
             )
         }
-        val collapsed = ChannelLanguage.collapse(preCollapsed)
 
-        fun canonFor(ch: Channel): String = canonicalKey(ch.name).ifEmpty { ch.normalizedName }
+        val numbered: List<Channel> = if (!jioTvPlusCatalog.isEmpty()) {
+            val matchedByNum = LinkedHashMap<Int, Channel>(sanitized.size)
+            val unmatched = ArrayList<Channel>(sanitized.size)
 
-        val numbered: List<Channel> = if (useDefaultNumbering) {
-            // Contiguous 101+ organized numbering: Category -> Language (Hindi first) ->
-            // JioTV ID order (then non-JioTV alphabetically), with SD + HD paired adjacent.
-            DefaultChannelNumbering.assign(
-                channels = collapsed,
-                jioOrderByKey = jioOrderByKey,
-                canonKeyOf = ::canonFor,
-                startNumber = 101
-            )
-        } else {
-            // Load persisted canonicalKey -> channel number map so toggling sources never shifts numbers.
-            val persistedNumbers = loadNumberMap(numberMapFile)
-            val reservedNumbers = persistedNumbers.values.filter { it in 1..9999 }.toHashSet()
-            val usedNumbers = HashSet<Int>()
-            val maxKnown = maxOf(
-                collapsed.maxOfOrNull { if (it.number in 1..9999 && !it.isCustomPlaylist) it.number else 0 } ?: 0,
-                reservedNumbers.maxOrNull() ?: 0
-            )
-            var cursor = if (maxKnown in 1..8500) {
-                ((maxKnown / 500) + 1) * 500 + 1
-            } else {
-                101
-            }
-            val nextNumberMap = LinkedHashMap<String, Int>(persistedNumbers)
-            var numberMapChanged = false
-
-            fun preferredTargetNum(canonKey: String, ch: Channel): Int {
-                val tpNum = tataPlayNumbers[canonKey]
-                if (tpNum != null && tpNum in 1..9999) return tpNum
-                if (!ch.isCustomPlaylist && ch.number in 1..9999) return ch.number
-                val persisted = persistedNumbers[canonKey]
-                if (persisted != null && persisted in 1..9999) return persisted
-                if (ch.number in 1..9999) return ch.number
-                return 0
-            }
-
-            val out = collapsed.map { canonFor(it) to it }.sortedWith(
-                compareBy<Pair<String, Channel>> { it.second.isCustomPlaylist && (tataPlayNumbers[it.first] ?: 0) !in 1..9999 }
-                    .thenBy { preferredTargetNum(it.first, it.second) <= 0 }
-                    .thenBy { (tataPlayNumbers[it.first] ?: 0) !in 1..9999 }
-                    .thenBy { preferredTargetNum(it.first, it.second).takeIf { n -> n in 1..9999 } ?: Int.MAX_VALUE }
-                    .thenBy { it.second.name }
-            ).map { (canonKey, ch) ->
-                val candidateNum = preferredTargetNum(canonKey, ch)
-                val finalNum = if (candidateNum in 1..9999 && usedNumbers.add(candidateNum)) {
-                    candidateNum
+            fun upsertMatched(entry: JioTvPlusEntry, ch: Channel) {
+                val existing = matchedByNum[entry.number]
+                val realExtraLangs = ch.languages.filter { it.isNotBlank() && !it.equals("Others", ignoreCase = true) }
+                val combinedLangs = (listOf(entry.language) + realExtraLangs).distinct()
+                if (existing == null) {
+                    matchedByNum[entry.number] = ch.copy(
+                        number = entry.number,
+                        name = entry.name,
+                        normalizedName = LanguageClassifier.normalizeKey(entry.name),
+                        category = entry.category,
+                        languages = combinedLangs,
+                        isHd = entry.isHd,
+                        poster = ch.poster.ifBlank { entry.thumbnail },
+                        jioChannelId = ch.jioChannelId.ifBlank { entry.jioId }
+                    )
                 } else {
-                    while (cursor <= 9999 && (cursor in reservedNumbers || !usedNumbers.add(cursor))) cursor++
-                    val allocated = if (cursor <= 9999) cursor++ else {
-                        var c2 = 1
-                        while (c2 <= 9999 && !usedNumbers.add(c2)) c2++
-                        c2
+                    val mergedSources = (existing.sources + ch.sources).distinctBy {
+                        "${it.provider}:${it.rawCncId}:${it.jioChannelId}:${it.streams.firstOrNull()?.url.orEmpty()}"
                     }
-                    reservedNumbers.add(allocated)
-                    allocated
+                    val mergedLangs = (existing.languages + realExtraLangs)
+                        .filter { it.isNotBlank() && !it.equals("Others", ignoreCase = true) }
+                        .distinct()
+                        .ifEmpty { listOf(entry.language) }
+                    matchedByNum[entry.number] = existing.copy(
+                        poster = existing.poster.ifBlank { ch.poster }.ifBlank { entry.thumbnail },
+                        languages = mergedLangs,
+                        sources = mergedSources,
+                        jioChannelId = existing.jioChannelId.ifBlank { ch.jioChannelId }.ifBlank { entry.jioId },
+                        businessType = existing.businessType.ifBlank { ch.businessType },
+                        isCatchup = existing.isCatchup || ch.isCatchup
+                    )
                 }
-                if (nextNumberMap[canonKey] != finalNum) {
-                    nextNumberMap[canonKey] = finalNum
-                    numberMapChanged = true
+            }
+
+            // Pass 1: Direct match against JioTV+ catalog (jio_id -> exact canon -> base -> bare TV/Channel)
+            for (ch in sanitized) {
+                val entry = jioTvPlusCatalog.match(ch.jioChannelId, ch.name)
+                if (entry != null) {
+                    upsertMatched(entry, ch)
+                } else {
+                    unmatched.add(ch)
                 }
-                ch.copy(number = finalNum)
             }
-            if (numberMapChanged && numberMapFile != null) {
-                saveNumberMap(numberMapFile, nextNumberMap)
+
+            // Pass 2: Collapse language dub families among remaining unmatched channels (e.g.
+            // "Cartoon Network Hindi" + "Cartoon Network Tamil" -> "Cartoon Network") and re-match
+            // against JioTV+ so multi-audio channels snap onto their exact JioTV+ LCN!
+            val collapsedUnmatched = ChannelLanguage.collapse(unmatched)
+            val trulyExtra = ArrayList<Channel>(collapsedUnmatched.size)
+            for (ch in collapsedUnmatched) {
+                val entry = jioTvPlusCatalog.match(ch.jioChannelId, ch.name)
+                if (entry != null) {
+                    upsertMatched(entry, ch)
+                } else if (!onlyJioTvMode) {
+                    trulyExtra.add(ch)
+                }
             }
-            out
+
+            if (onlyJioTvMode) {
+                matchedByNum.values.sortedBy { it.number }
+            } else {
+                val maxJioNum = maxOf(
+                    jioTvPlusCatalog.entries.maxOfOrNull { it.number } ?: 5000,
+                    matchedByNum.keys.maxOrNull() ?: 5000
+                )
+                val extraStart = ((maxJioNum / 100) + 1) * 100 + 1
+                val numberedExtras = assignExtraNumbers(trulyExtra, startNumber = maxOf(5101, extraStart))
+                (matchedByNum.values + numberedExtras).sortedWith(compareBy<Channel> { it.number }.thenBy { it.name })
+            }
+        } else if (onlyJioTvMode) {
+            emptyList()
+        } else {
+            val collapsed = ChannelLanguage.collapse(sanitized)
+            assignExtraNumbers(collapsed, startNumber = 101)
         }
 
         // Hide inactive / not-in-plan channels when toggled OR auto-enabled (JioTV without CNCVerse).
@@ -435,33 +566,5 @@ object ChannelCatalogMerger {
         }
 
         return filtered.sortedWith(compareBy<Channel> { it.number }.thenBy { it.name })
-    }
-
-    private fun loadNumberMap(file: File?): Map<String, Int> {
-        if (file == null || !file.exists() || file.length() == 0L) return emptyMap()
-        return try {
-            val obj = JSONObject(file.readText(Charsets.UTF_8))
-            val out = LinkedHashMap<String, Int>(obj.length())
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val v = obj.optInt(k, 0)
-                if (v in 1..9999) out[k] = v
-            }
-            out
-        } catch (_: Exception) {
-            emptyMap()
-        }
-    }
-
-    private fun saveNumberMap(file: File, map: Map<String, Int>) {
-        try {
-            val obj = JSONObject()
-            for ((k, v) in map) {
-                if (v in 1..9999) obj.put(k, v)
-            }
-            ZeeRepository.writeFileAtomically(file, obj.toString())
-        } catch (_: Exception) {
-        }
     }
 }

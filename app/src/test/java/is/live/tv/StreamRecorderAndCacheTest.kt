@@ -6,6 +6,8 @@ import `is`.live.tv.data.jio.EpgProgram
 import `is`.live.tv.data.jio.EpgRepository
 import `is`.live.tv.data.jio.JioApiClient
 import `is`.live.tv.data.jio.JioChannel
+import `is`.live.tv.data.jio.JioTvPlusCatalog
+import `is`.live.tv.data.jio.JioTvPlusEntry
 import `is`.live.tv.data.jio.PublicIptvRepository
 import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.TclChannelRepository
@@ -100,13 +102,13 @@ class StreamRecorderAndCacheTest {
     }
 
     @Test
-    fun tataPlayNumberingPrioritizesOfficialLcnOverJioIdsWithoutCollisions() {
+    fun jioTvPlusCatalogNumbersOverrideJioIdsWithoutCollisions() {
         val jioA = JioChannel(
             id = "173",
             name = "Aaj Tak HD",
             logoUrl = "",
             group = "News",
-            channelNumber = 508, // collides with Aaj Tak HD's Tata Play LCN if Tata Play didn't run first
+            channelNumber = 508,
             language = "Hindi"
         )
         val jioOther = JioChannel(
@@ -128,34 +130,45 @@ class StreamRecorderAndCacheTest {
             sources = listOf(StreamSource("", "", "SamsungTV+", listOf(RawStreamSpec("https://example.invalid/s.m3u8", "Star Plus HD", "", "Entertainment", "", "", "", emptyMap())))),
             isCustomPlaylist = true
         )
+        val catalog = JioTvPlusCatalog(
+            listOf(
+                JioTvPlusEntry(508, "173", "300001", "Aaj Tak HD", "Hindi", "News", isHd = true),
+                JioTvPlusEntry(115, "1132", "301998", "Star Plus HD", "Hindi", "Entertainment", isHd = true)
+            )
+        )
         val merged = ChannelCatalogMerger.merge(
             cncChannels = emptyList(),
             jioChannels = listOf(jioA, jioOther),
             isJioLoggedIn = true,
             notInPlanIds = emptySet(),
             extraChannels = listOf(fastStar),
-            tataPlayNumbers = mapOf("aajtakhd" to 508, "starplushd" to 115)
+            jioTvPlusCatalog = catalog
         )
         val byName = merged.associateBy { it.name }
         assertEquals(508, byName["Aaj Tak HD"]?.number)
         assertEquals(115, byName["Star Plus HD"]?.number)
-        assertTrue((byName["Other News"]?.number ?: 0) != 508)
+        assertTrue((byName["Other News"]?.number ?: 0) >= 5101)
     }
 
     @Test
-    fun tataPlayNumberingAppliesAfterCollapsingDubFamilies() {
+    fun jioTvPlusCatalogKeepsDistinctChannelEntriesByJioId() {
         val cnHindi = JioChannel("816", "Cartoon Network Hindi", "", "Kids", 816, "Hindi")
         val cnTamil = JioChannel("817", "Cartoon Network Tamil", "", "Kids", 817, "Tamil")
-        val cnTelugu = JioChannel("166", "Cartoon Network Telugu", "", "Kids", 166, "Telugu")
+        val catalog = JioTvPlusCatalog(
+            listOf(
+                JioTvPlusEntry(667, "816", "300501", "Cartoon Network Hindi", "Hindi", "Kids", isHd = false),
+                JioTvPlusEntry(668, "817", "300502", "Cartoon Network Tamil", "Tamil", "Kids", isHd = false)
+            )
+        )
         val merged = ChannelCatalogMerger.merge(
             cncChannels = emptyList(),
-            jioChannels = listOf(cnHindi, cnTamil, cnTelugu),
+            jioChannels = listOf(cnHindi, cnTamil),
             isJioLoggedIn = true,
             notInPlanIds = emptySet(),
-            tataPlayNumbers = mapOf("cartoonnetwork" to 667)
+            jioTvPlusCatalog = catalog
         )
-        val cn = merged.firstOrNull { it.name == "Cartoon Network" }
-        assertEquals(667, cn?.number)
+        assertEquals(667, merged.firstOrNull { it.name == "Cartoon Network Hindi" }?.number)
+        assertEquals(668, merged.firstOrNull { it.name == "Cartoon Network Tamil" }?.number)
     }
 
     @Test

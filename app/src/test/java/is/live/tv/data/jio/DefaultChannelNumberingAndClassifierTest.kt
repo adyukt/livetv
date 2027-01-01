@@ -2,7 +2,6 @@ package `is`.live.tv.data.jio
 
 import `is`.live.tv.data.lang.ChannelClassifier
 import `is`.live.tv.data.model.Channel
-import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.RawStreamSpec
 import `is`.live.tv.data.model.StreamSource
 import `is`.live.tv.data.prefs.SettingsStore
@@ -69,8 +68,7 @@ class DefaultChannelNumberingAndClassifierTest {
             jioChannels = emptyList(),
             isJioLoggedIn = false,
             notInPlanIds = emptySet(),
-            extraChannels = listOf(nick1, nick2, sonyEntHd, testJunk),
-            useDefaultNumbering = true
+            extraChannels = listOf(nick1, nick2, sonyEntHd, testJunk)
         )
         assertEquals(2, merged.size)
         assertTrue(merged.none { it.name.startsWith("TEST") })
@@ -79,57 +77,97 @@ class DefaultChannelNumberingAndClassifierTest {
     }
 
     @Test
-    fun default_numbering_orders_category_language_jioid_and_pairs_sd_hd() {
-        val jioChannels = listOf(
-            JioChannel("300", "Aaj Tak", "", "News", 300, "Hindi"),
-            JioChannel("144", "Colors", "", "Entertainment", 144, "Hindi"),
-            JioChannel("950", "Colors HD", "", "Entertainment", 950, "Hindi"),
-            JioChannel("120", "Star Plus", "", "Entertainment", 120, "Hindi"),
-            JioChannel("500", "Zee Cafe", "", "Entertainment", 500, "English")
-        )
-        val extraNonJio = listOf(
-            Channel(
-                number = 0, name = "Alpha Hindi Show", normalizedName = "alpha hindi show",
-                category = "Entertainment", languages = listOf("Hindi"), isHd = false, poster = "",
-                sources = listOf(StreamSource("", "", "SamsungTV+", emptyList()))
-            ),
-            Channel(
-                number = 0, name = "Beta English Show", normalizedName = "beta english show",
-                category = "Entertainment", languages = listOf("English"), isHd = false, poster = "",
-                sources = listOf(StreamSource("", "", "SamsungTV+", emptyList()))
+    fun jiotvplus_catalog_numbers_categories_suffixes_and_only_jiotv_mode() {
+        val jioPlus = JioTvPlusCatalog(
+            listOf(
+                JioTvPlusEntry(115, "1132", "301998", "Star Plus HD", "Hindi", "Entertainment", isHd = true),
+                JioTvPlusEntry(128, "291", "300266", "Sony Entertainment Television HD", "Hindi", "Entertainment", isHd = true),
+                JioTvPlusEntry(312, "2832", "301001", "Sony MAX HD", "Hindi", "Movies", isHd = true),
+                JioTvPlusEntry(355, "2834", "301002", "Sony MAX 2", "Hindi", "Movies", isHd = false),
+                JioTvPlusEntry(658, "1373", "302071", "Disney", "Hindi", "Kids", isHd = false)
             )
         )
+        val penguSonyMaxUk = Channel(
+            number = 0, name = "Sony MAX UK", normalizedName = "sonymaxuk",
+            category = "Movies", languages = listOf("Hindi"), isHd = false, poster = "",
+            sources = listOf(StreamSource("https://pengu.uk/x", "pp:1", "PenguPlay", emptyList()))
+        )
+        val penguSonyMaxHd = Channel(
+            number = 0, name = "Sony MAX FHD (UK)", normalizedName = "sonymaxhd",
+            category = "Movies", languages = listOf("Hindi"), isHd = true, poster = "",
+            sources = listOf(StreamSource("https://pengu.uk/x", "pp:2", "PenguPlay", emptyList()))
+        )
+        val penguSonyMax2Hd = Channel(
+            number = 0, name = "Sony MAX 2 HD", normalizedName = "sonymax2hd",
+            category = "Movies", languages = listOf("Hindi"), isHd = true, poster = "",
+            sources = listOf(StreamSource("https://pengu.uk/x", "pp:3", "PenguPlay", emptyList()))
+        )
+        val penguSonyTvUk = Channel(
+            number = 0, name = "Sony TV FHD (UK)", normalizedName = "sonytvhd",
+            category = "Entertainment", languages = listOf("Hindi"), isHd = true, poster = "",
+            sources = listOf(StreamSource("https://pengu.uk/x", "pp:4", "PenguPlay", emptyList()))
+        )
+        val extraNonJio = Channel(
+            number = 0, name = "Random FAST Show", normalizedName = "randomfastshow",
+            category = "Entertainment", languages = listOf("English"), isHd = false, poster = "",
+            sources = listOf(StreamSource("", "", "SamsungTV+", emptyList()))
+        )
 
-        val merged = ChannelCatalogMerger.merge(
+        val mergedAll = ChannelCatalogMerger.merge(
             cncChannels = emptyList(),
-            jioChannels = jioChannels,
+            jioChannels = listOf(JioChannel("1373", "Disney", "", "Kids", 999, "Hindi")),
             isJioLoggedIn = true,
             notInPlanIds = emptySet(),
-            extraChannels = extraNonJio,
-            useDefaultNumbering = true
+            extraChannels = listOf(penguSonyMaxUk, penguSonyMaxHd, penguSonyMax2Hd, penguSonyTvUk, extraNonJio),
+            jioTvPlusCatalog = jioPlus,
+            onlyJioTvMode = false
         )
+        // Sony MAX UK + Sony MAX FHD (UK) both map and merge onto 312 Sony MAX HD
+        val sonyMax = mergedAll.first { it.number == 312 }
+        assertEquals("Sony MAX HD", sonyMax.name)
+        assertEquals("Movies", sonyMax.category)
+        assertEquals(2, sonyMax.sources.size)
+        assertEquals("Sony MAX 2", mergedAll.first { it.number == 355 }.name)
+        assertEquals("Sony Entertainment Television HD", mergedAll.first { it.number == 128 }.name)
+        assertEquals("Disney", mergedAll.first { it.number == 658 }.name)
+        // Non-JioTV channel placed cleanly above 5100 without colliding
+        assertTrue(mergedAll.first { it.name == "Random FAST Show" }.number >= 5101)
 
-        assertEquals(ChannelNumbering.DEFAULT, ChannelNumbering.fromName(null))
-        // Expected contiguous 101+:
-        // 101: Aaj Tak (News / Hindi / Jio)
-        // 102: Star Plus (Entertainment / Hindi / Jio 120)
-        // 103: Colors (Entertainment / Hindi / Jio 144)
-        // 104: Colors HD (paired right next to Colors even though Jio ID is 950!)
-        // 105: Alpha Hindi Show (Entertainment / Hindi / non-Jio)
-        // 106: Zee Cafe (Entertainment / English / Jio 500)
-        // 107: Beta English Show (Entertainment / English / non-Jio)
-        assertEquals(
-            listOf(
-                101 to "Aaj Tak",
-                102 to "Star Plus",
-                103 to "Colors",
-                104 to "Colors HD",
-                105 to "Alpha Hindi Show",
-                106 to "Zee Cafe",
-                107 to "Beta English Show"
-            ),
-            merged.map { it.number to it.name }
+        // Only JioTV Mode hides non-JioTV channels even though SamsungTV+ is in extraChannels
+        val onlyJio = ChannelCatalogMerger.merge(
+            cncChannels = emptyList(),
+            jioChannels = listOf(JioChannel("1373", "Disney", "", "Kids", 999, "Hindi")),
+            isJioLoggedIn = true,
+            notInPlanIds = emptySet(),
+            extraChannels = listOf(penguSonyMaxUk, penguSonyMaxHd, penguSonyMax2Hd, penguSonyTvUk, extraNonJio),
+            jioTvPlusCatalog = jioPlus,
+            onlyJioTvMode = true
         )
+        assertEquals(listOf(128, 312, 355, 658), onlyJio.map { it.number })
+        assertTrue(onlyJio.none { it.name == "Random FAST Show" })
+
+        // Verify unauthenticated JioTV+ API parser filters test channels & normalizes categories/languages
+        val apiJson = """
+            {"code":200,"data":{
+              "302071":{"contentId":"302071","extId":"1373","name":"Disney","language":" Hindi ","genres":["Kids"],"quality":"SD","channelNumber":658,"isPremium":true},
+              "304285":{"contentId":"304285","extId":"3625","name":"R Business","language":"English","genres":["Business News"],"quality":"HD","channelNumber":624,"isPremium":false},
+              "301920":{"contentId":"301920","extId":"2001","name":"Test TV+","language":"English","genres":["Movies"],"quality":"SD","channelNumber":9901,"isPremium":false}
+            }}
+        """.trimIndent()
+        val parsedApi = JioTvPlusCatalog.parseApiResponse(apiJson)!!
+        assertEquals(2, parsedApi.entries.size)
+        assertEquals("Business", parsedApi.findByNumber(624)?.category)
+        assertEquals("Hindi", parsedApi.findByNumber(658)?.language)
+        assertTrue(parsedApi.findByNumber(9901) == null)
+    }
+
+    @Test
+    fun pengu_normalize_handles_unparen_uk_suffix_and_aliases() {
+        assertEquals("Sony Max", PenguPlayRepository.cleanPenguTitle("IN | SONY MAX UK"))
+        assertEquals("Sony Max HD", PenguPlayRepository.cleanPenguTitle("IN | SONY MAX FHD UK"))
+        assertEquals("News18 UP UK", PenguPlayRepository.cleanPenguTitle("HINDI | NEWS 18 UP UK"))
+        assertEquals("Colors Bangla HD", PenguPlayRepository.cleanPenguTitle("IN: Colors_Bengali_HD"))
+        assertEquals("Investigation Discovery HD", PenguPlayRepository.cleanPenguTitle("HINDI | DISCOVERY ID HD"))
     }
 
     @Test
@@ -165,7 +203,7 @@ class DefaultChannelNumberingAndClassifierTest {
         // Indian HD feeds precede UK FHD and UK HEVC feeds for failover order
         assertEquals(listOf("HD", "HD", "FHD · UK", "HEVC · UK"), colorsHd.sources.map { it.sourceLabel })
 
-        val colorsBengaliHd = filtered.first { it.name == "Colors Bengali HD" }
+        val colorsBengaliHd = filtered.first { it.name == "Colors Bangla HD" }
         assertTrue(colorsBengaliHd.isHd)
         assertEquals("Bengali", colorsBengaliHd.languages.first())
 
@@ -240,8 +278,7 @@ class DefaultChannelNumberingAndClassifierTest {
             isJioLoggedIn = false,
             notInPlanIds = emptySet(),
             cncEnabled = false,
-            clownEnabled = true,
-            useDefaultNumbering = true
+            clownEnabled = true
         )
         assertEquals(listOf("Colors HD"), onlyClown.map { it.name })
 
@@ -251,8 +288,7 @@ class DefaultChannelNumberingAndClassifierTest {
             isJioLoggedIn = false,
             notInPlanIds = emptySet(),
             cncEnabled = true,
-            clownEnabled = false,
-            useDefaultNumbering = true
+            clownEnabled = false
         )
         assertEquals(listOf("Star Plus"), onlyJioPlus.map { it.name })
 

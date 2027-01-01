@@ -415,7 +415,11 @@ class StreamResolverTest {
         assertTrue(JioLoadErrorHandlingPolicy.retryInsteadOfFallback(403, 1, 4, jioHost = true))
         assertTrue(!JioLoadErrorHandlingPolicy.retryInsteadOfFallback(403, 5, 4, jioHost = true))
         assertTrue(!JioLoadErrorHandlingPolicy.retryInsteadOfFallback(403, 1, 4, jioHost = false))
-        assertEquals(androidx.media3.common.C.TIME_UNSET, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(502, 1, isManifest = true))
+        assertEquals(500L, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(502, 1, isManifest = true))
+        assertEquals(1000L, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(502, 2, isManifest = true))
+        assertEquals(androidx.media3.common.C.TIME_UNSET, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(502, 3, isManifest = true))
+        assertEquals(1500L, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(503, 3, isManifest = false))
+        assertEquals(androidx.media3.common.C.TIME_UNSET, JioLoadErrorHandlingPolicy.outsideRetryDelayMs(503, 4, isManifest = false))
     }
 
     @Test

@@ -26,7 +26,7 @@ object PenguPlayRepository {
     const val CACHE_FILE = "pengu_catalog_cache.json"
     private const val CACHE_TTL_MS = 6L * 60L * 60L * 1000L
     private const val PAGE_SIZE = 200
-    private const val MAX_PAGES = 10
+    private const val MAX_PAGES = 15
 
     // All 19 India/Hindi live catalogs reported by pengu.uk are subsets of pp-live-country-in.
     private val PRIMARY_CATALOG_IDS = listOf("pp-live-country-in")
@@ -80,7 +80,15 @@ object PenguPlayRepository {
         RegexOption.IGNORE_CASE
     )
     private val PAREN_MARKER_REGEX = Regex(
-        "\\s*\\((?:uk|eu|us|in|ind|4k|uhd|fhd|hd\\+?|sd|hevc|h\\.?265|s|d|lk|news|hindi|eng|english|tamil|telugu|kannada|malayalam|punjabi|bengali|gujarati|marathi|odia)\\)\\s*",
+        "\\s*\\((?:uk|eu|us|in|ind|asia|intl|4k|uhd|fhd|hd\\+?|sd|hevc|h\\.?265|s|d|lk|news|hindi|eng|english|tamil|telugu|kannada|malayalam|punjabi|bengali|gujarati|marathi|odia)\\)\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val TRAILING_REGION_SUFFIX_REGEX = Regex(
+        "\\s+(?:uk|eu|us|asia|intl|international|india|ind)\\s*$",
+        RegexOption.IGNORE_CASE
+    )
+    private val KEEP_TRAILING_REGION_BRANDS = Regex(
+        "^(?:dd\\s+india|bbc\\s+(?:news\\s+)?india|times\\s+now\\s+india|news\\s*18\\s+up\\s*&?\\s*uk|news\\s+state\\s+up\\s*&?\\s*uk|zee\\s+cinema\\s+international|disney\\s+international|harvest\\s+tv\\s+usa|tv\\s+asia|brit\\s+asia|utv\\s+india|abp\\s+news\\s+india|india\\s+today|mbc\\s+music\\s+india|wion\\s+india)\\b",
         RegexOption.IGNORE_CASE
     )
     private val QUALITY_TOKEN_REGEX = Regex(
@@ -144,7 +152,11 @@ object PenguPlayRepository {
         Regex("^star\\s+movie$", RegexOption.IGNORE_CASE) to "Star Movies",
         Regex("^star\\s+movie\\s+select$", RegexOption.IGNORE_CASE) to "Star Movies Select",
         Regex("^national\\s+geo$", RegexOption.IGNORE_CASE) to "National Geographic",
-        Regex("^investigation\\s+discovery$", RegexOption.IGNORE_CASE) to "Discovery ID",
+        Regex("^investigation\\s+discovery$", RegexOption.IGNORE_CASE) to "Investigation Discovery",
+        Regex("^discovery\\s+id$", RegexOption.IGNORE_CASE) to "Investigation Discovery",
+        Regex("^colors\\s+bengali$", RegexOption.IGNORE_CASE) to "Colors Bangla",
+        Regex("^pogo\\s+kids$", RegexOption.IGNORE_CASE) to "Pogo",
+        Regex("^republic\\s+news$", RegexOption.IGNORE_CASE) to "Republic TV",
         Regex("^set\\s+max$", RegexOption.IGNORE_CASE) to "Sony Max",
         Regex("^sab\\s+tv$", RegexOption.IGNORE_CASE) to "Sony SAB",
         Regex("^sony\\s+tv$", RegexOption.IGNORE_CASE) to "SET",
@@ -160,16 +172,19 @@ object PenguPlayRepository {
         Regex("^the\\s+q\\s+you$", RegexOption.IGNORE_CASE) to "The Q",
         Regex("^india\\s+tv\\s+news$", RegexOption.IGNORE_CASE) to "India TV",
         Regex("^zee\\s+rajasthan\\s+news$", RegexOption.IGNORE_CASE) to "Zee Rajasthan",
-        Regex("^zee\\s+news\\s+mp\\s*/\\s*chattisgarh$", RegexOption.IGNORE_CASE) to "Zee MP Chhattisgarh",
-        Regex("^zee\\s+news\\s+mp$", RegexOption.IGNORE_CASE) to "Zee MP",
+        Regex("^zee\\s+news\\s+mp\\s*/\\s*chattisgarh$", RegexOption.IGNORE_CASE) to "Zee Madhya Pradesh Chattisgarh",
+        Regex("^zee\\s+news\\s+mp$", RegexOption.IGNORE_CASE) to "Zee Madhya Pradesh Chattisgarh",
+        Regex("^zee\\s+news\\s+up$", RegexOption.IGNORE_CASE) to "Zee Uttar Pradesh Uttarakhand",
+        Regex("^zee\\s+news\\s+bihar$", RegexOption.IGNORE_CASE) to "Zee Bihar Jharkhand",
+        Regex("^zee\\s+delhi\\s+haryana$", RegexOption.IGNORE_CASE) to "Zee Delhi NCR Haryana",
         Regex("^news18\\s+news\\s+up$", RegexOption.IGNORE_CASE) to "News18 UP UK",
         Regex("^news\\s+state\\s+mp\\s+chg$", RegexOption.IGNORE_CASE) to "News State MP CG",
         Regex("^ndtv\\s+24/7$", RegexOption.IGNORE_CASE) to "NDTV 24x7",
         Regex("^zing\\s+tv$", RegexOption.IGNORE_CASE) to "Zing",
         Regex("^zoom\\s+tv$", RegexOption.IGNORE_CASE) to "Zoom",
         Regex("^al\\s*jazeera$", RegexOption.IGNORE_CASE) to "Al Jazeera",
-        Regex("^ten\\s+3$", RegexOption.IGNORE_CASE) to "Sony Ten 3",
-        Regex("^sony\\s+ten\\s+5$", RegexOption.IGNORE_CASE) to "Sony Ten 5"
+        Regex("^ten\\s+([1-5])$", RegexOption.IGNORE_CASE) to "Sony Sports Ten $1",
+        Regex("^sony\\s+ten\\s+([1-5])$", RegexOption.IGNORE_CASE) to "Sony Sports Ten $1"
     )
 
     internal data class NormalizedTitle(
@@ -354,7 +369,8 @@ object PenguPlayRepository {
         val isHevc = Regex("\\b(hevc|h\\.?265)\\b", RegexOption.IGNORE_CASE).containsMatchIn(noEmoji)
         val isHdExplicit = Regex("\\bhd\\s*\\+|\\bhd\\s+plus\\b|\\bhd\\b|\\b\\d+hd\\b", RegexOption.IGNORE_CASE).containsMatchIn(noEmoji)
         val isSdExplicit = Regex("\\bsd\\b|\\(s\\)|\\(d\\)", RegexOption.IGNORE_CASE).containsMatchIn(noEmoji)
-        val isUk = Regex("\\((?:uk|eu)\\)|\\bindia\\s+eu\\b", RegexOption.IGNORE_CASE).containsMatchIn("$noEmoji $genre")
+        val isUk = Regex("\\((?:uk|eu)\\)|\\bindia\\s+eu\\b|\\s+(?:uk|eu)\\s*$", RegexOption.IGNORE_CASE).containsMatchIn("$noEmoji $genre") &&
+            !Regex("\\b(?:up|uttar\\s+pradesh)\\s*&?\\s*uk\\b", RegexOption.IGNORE_CASE).containsMatchIn(noEmoji)
         val isUs = lowRaw.startsWith("us ") || lowRaw.startsWith("us(")
 
         val isHd = is4k || isFhd || isHevc || isHdExplicit
@@ -408,6 +424,10 @@ object PenguPlayRepository {
         // Strip redundant trailing "Hindi" / "Eng" from dub-named feeds like "Animal Planet Hindi"
         if (TRAILING_LANG_SUFFIX_TO_STRIP.containsMatchIn(s) && !KEEP_TRAILING_LANG_BRANDS.containsMatchIn(s)) {
             s = s.replace(TRAILING_LANG_SUFFIX_TO_STRIP, "").trim()
+        }
+        // Strip un-parenthesized trailing region suffixes like "Sony Max UK" or "Star Vijay India"
+        if (TRAILING_REGION_SUFFIX_REGEX.containsMatchIn(s) && !KEEP_TRAILING_REGION_BRANDS.containsMatchIn(s)) {
+            s = s.replace(TRAILING_REGION_SUFFIX_REGEX, "").trim()
         }
         // Strip stray numeric suffix on Discovery_Kids_1
         s = s.replace(Regex("^(discovery\\s+kids)\\s+1$", RegexOption.IGNORE_CASE), "$1")
@@ -510,7 +530,7 @@ object PenguPlayRepository {
         if (cleanBase.isEmpty() || penguId.isBlank()) return emptyList()
         val encodedId = URLEncoder.encode(penguId, "UTF-8").replace("+", "%20")
         val endpoint = "$cleanBase/stream/tv/$encodedId.json"
-        val body = httpGet(endpoint, timeoutMs = 15_000) ?: return emptyList()
+        val body = httpGet(endpoint, connectTimeoutMs = 8_000, readTimeoutMs = 14_000) ?: return emptyList()
         return parseStreamUrls(body)
     }
 
@@ -624,13 +644,16 @@ object PenguPlayRepository {
         return JSONObject().put("metas", allMetas).toString()
     }
 
-    private fun httpGet(urlStr: String, timeoutMs: Int): String? {
+    private fun httpGet(urlStr: String, timeoutMs: Int): String? =
+        httpGet(urlStr, connectTimeoutMs = 10_000, readTimeoutMs = timeoutMs)
+
+    private fun httpGet(urlStr: String, connectTimeoutMs: Int, readTimeoutMs: Int): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = timeoutMs
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "LiveTV/1.0 (AndroidTV)")
             }

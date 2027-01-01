@@ -102,6 +102,7 @@ class TvPlayerManager(
     private var tokenRefreshFuture: Future<*>? = null
 
     private var bufferPreset: BufferPreset = initialBufferPreset
+    private var penguDeepBufferActive: Boolean = false
     private var useTextureView: Boolean = initialUseTextureView && textureView != null
 
     private var activeChannel: Channel? = null
@@ -370,15 +371,14 @@ class TvPlayerManager(
             .build()
         bandwidthMeter = bwMeter
 
+        val minBuf = if (penguDeepBufferActive) maxOf(bufferPreset.minBufferMs, PENGU_MIN_BUFFER_MS) else bufferPreset.minBufferMs
+        val maxBuf = if (penguDeepBufferActive) maxOf(bufferPreset.maxBufferMs, PENGU_MAX_BUFFER_MS) else bufferPreset.maxBufferMs
+        val playBuf = if (penguDeepBufferActive) maxOf(bufferPreset.playbackBufferMs, PENGU_PLAYBACK_BUFFER_MS) else bufferPreset.playbackBufferMs
+        val rebuf = if (penguDeepBufferActive) maxOf(bufferPreset.rebufferMs, PENGU_REBUFFER_MS) else bufferPreset.rebufferMs
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                bufferPreset.minBufferMs,
-                bufferPreset.maxBufferMs,
-                bufferPreset.playbackBufferMs,
-                bufferPreset.rebufferMs
-            )
+            .setBufferDurationsMs(minBuf, maxBuf, playBuf, rebuf)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(8_000, true)
+            .setBackBuffer(if (penguDeepBufferActive) 20_000 else 8_000, true)
             .build()
 
         return ExoPlayer.Builder(context.applicationContext)
@@ -1305,7 +1305,18 @@ class TvPlayerManager(
         }
     }
 
+    private fun ensureBufferProfile(isPengu: Boolean) {
+        if (penguDeepBufferActive == isPengu) return
+        penguDeepBufferActive = isPengu
+        val old = player
+        old.removeListener(playerListener)
+        old.release()
+        player = buildPlayer()
+    }
+
     private fun prepareCandidate(cand: PlaybackCandidate) {
+        val isPenguStream = cand.provider.equals(PenguPlayRepository.PROVIDER_PENGU, ignoreCase = true)
+        ensureBufferProfile(isPenguStream)
         activeCandidate = cand
         appliedAudioOverrideForCurrentSource = false
         val isJioStream = activeJioChannelIdForRefresh != null && cand.url.contains("jio.com", ignoreCase = true)
@@ -1351,7 +1362,14 @@ class TvPlayerManager(
             cand.url
         }
 
-        val liveOffsetMs = if (activeCatchup == null) settingsStore?.liveEdgeOffset?.offsetMs ?: 0L else 0L
+        val userLiveOffsetMs = if (activeCatchup == null) settingsStore?.liveEdgeOffset?.offsetMs ?: 0L else 0L
+        // PenguPlay serves 10-15s TS segments; staying ~1.5 segments behind live edge prevents
+        // constant buffer starvation and playback hiccups.
+        val liveOffsetMs = if (isPenguStream && activeCatchup == null) {
+            maxOf(userLiveOffsetMs, PENGU_LIVE_OFFSET_MS)
+        } else {
+            userLiveOffsetMs
+        }
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(resolvedUrl))
         if (liveOffsetMs > 0L) {
             mediaItemBuilder.setLiveConfiguration(
@@ -1435,10 +1453,11 @@ class TvPlayerManager(
         if (effectiveCandCookie.isNotBlank()) {
             headers["Cookie"] = effectiveCandCookie
         }
+        val isPengu = cand.provider.equals(PenguPlayRepository.PROVIDER_PENGU, ignoreCase = true)
         val baseFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(cand.userAgent.ifBlank { "LiveTV/1.0 (AndroidTV)" })
-            .setConnectTimeoutMs(5_000)
-            .setReadTimeoutMs(8_000)
+            .setConnectTimeoutMs(if (isPengu) PENGU_CONNECT_TIMEOUT_MS else 5_000)
+            .setReadTimeoutMs(if (isPengu) PENGU_READ_TIMEOUT_MS else 8_000)
             .setAllowCrossProtocolRedirects(true)
             .apply {
                 if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
@@ -1887,5 +1906,13 @@ class TvPlayerManager(
             "", "und" -> "Default Audio"
             else -> code.uppercase()
         }
+
+        private const val PENGU_MIN_BUFFER_MS = 30_000
+        private const val PENGU_MAX_BUFFER_MS = 75_000
+        private const val PENGU_PLAYBACK_BUFFER_MS = 2_500
+        private const val PENGU_REBUFFER_MS = 6_000
+        private const val PENGU_CONNECT_TIMEOUT_MS = 8_000
+        private const val PENGU_READ_TIMEOUT_MS = 20_000
+        private const val PENGU_LIVE_OFFSET_MS = 20_000L
     }
 }

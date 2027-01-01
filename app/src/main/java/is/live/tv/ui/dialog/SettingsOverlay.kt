@@ -22,7 +22,6 @@ import `is`.live.tv.data.jio.SamsungTvPlusRepository
 import `is`.live.tv.data.jio.ZeeRepository
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.BufferPreset
-import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.LiveEdgeOffset
 import `is`.live.tv.data.model.PlaylistConfig
 import `is`.live.tv.data.model.RefreshInterval
@@ -411,6 +410,22 @@ class SettingsOverlay(
                             "Enable JioTV",
                             if (settings.jioTvEnabled) "On" else "Off",
                             "Prioritize official JioTV feeds for channels included in your account plan."
+                        )
+                    )
+                    add(
+                        SimplePillItem(
+                            "toggle_only_jiotv_mode",
+                            "Only JioTV Channels",
+                            if (settings.onlyJioTvMode) "On" else "Off",
+                            "Show ONLY channels listed in the JioTV+ catalog (exact JioTV+ channel numbers and categories), hiding all extra channels even when other sources are enabled. Streams from other enabled sources still map as backups for JioTV+ channels."
+                        )
+                    )
+                    add(
+                        SimplePillItem(
+                            "refresh_jiotvplus_catalog",
+                            "Refresh JioTV+ Lineup",
+                            "",
+                            "Download the latest JioTV+ channel numbers and categories directly from the public metadata API (also refreshes automatically every 14 days)."
                         )
                     )
                     add(
@@ -831,10 +846,16 @@ class SettingsOverlay(
                         "Open the channel timeline directly when selecting a category without asking for a language first."
                     ),
                     SimplePillItem(
-                        "channel_numbering",
-                        "Channel Numbering",
-                        settings.channelNumbering.label,
-                        "Default (101+): grouped by category, then language (Hindi first), then JioTV ID order with SD & HD paired together. Or JioTV ID, Jio STB Number, or Tata Play Number."
+                        "toggle_only_jiotv_mode",
+                        "Only JioTV Channels",
+                        if (settings.onlyJioTvMode) "On" else "Off",
+                        "Hides every channel outside the JioTV+ catalog even if other sources are enabled. Enabled sources still map their streams onto matching JioTV+ channels."
+                    ),
+                    SimplePillItem(
+                        "refresh_jiotvplus_catalog",
+                        "Refresh JioTV+ Lineup",
+                        "",
+                        "Uses exact JioTV+ channel numbers & categories from the local catalog. Tap to refresh from the public metadata API (auto-refreshes every 14 days)."
                     ),
                     SimplePillItem(
                         "open_subtitles",
@@ -1361,12 +1382,14 @@ class SettingsOverlay(
                 onRefreshSource("tcl")
                 renderPage(Page.SOURCE_TCL, resetFocus = false)
             }
-            item.id == "channel_numbering" -> {
-                val modes = ChannelNumbering.entries
-                val next = modes[(modes.indexOf(settings.channelNumbering) + 1) % modes.size]
-                settings.channelNumbering = next
+            item.id == "toggle_only_jiotv_mode" -> {
+                settings.onlyJioTvMode = !settings.onlyJioTvMode
                 onSourcesChanged()
-                renderPage(Page.DISPLAY, resetFocus = false)
+                renderPage(currentPage, resetFocus = false, focusItemId = item.id)
+            }
+            item.id == "refresh_jiotvplus_catalog" -> {
+                onRefreshSource("jiotvplus")
+                renderPage(currentPage, resetFocus = false, focusItemId = item.id)
             }
             item.id == "toggle_hide_not_in_plan" -> {
                 val next = !settings.hideNotInPlan

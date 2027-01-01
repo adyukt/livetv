@@ -71,7 +71,8 @@ class JioLoadErrorHandlingPolicy(
 
         fun outsideRetryDelayMs(code: Int, errorCount: Int, isManifest: Boolean): Long? {
             if (code != 404 && code != 410 && code !in 500..599) return null
-            return if (!isManifest && errorCount <= 1) 500L else C.TIME_UNSET
+            val maxRetries = if (isManifest) 2 else 3
+            return if (errorCount <= maxRetries) 500L * errorCount else C.TIME_UNSET
         }
     }
 }

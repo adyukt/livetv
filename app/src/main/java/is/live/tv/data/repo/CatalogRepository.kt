@@ -1082,12 +1082,12 @@ class CatalogRepository(
         )
 
         private val PREFERRED_CATEGORY_ORDER = listOf(
-            "News",
             "Entertainment",
+            "News",
             "Movies",
-            "Music",
             "Sports",
             "Kids",
+            "Music",
             "Infotainment",
             "Lifestyle",
             "Devotional",

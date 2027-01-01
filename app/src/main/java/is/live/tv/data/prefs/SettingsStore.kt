@@ -6,7 +6,6 @@ import android.util.Base64
 import `is`.live.tv.data.jio.JioAuthData
 import `is`.live.tv.data.model.AspectMode
 import `is`.live.tv.data.model.BufferPreset
-import `is`.live.tv.data.model.ChannelNumbering
 import `is`.live.tv.data.model.LiveEdgeOffset
 import `is`.live.tv.data.model.PlaylistConfig
 import `is`.live.tv.data.model.RefreshInterval
@@ -187,23 +186,13 @@ class SettingsStore(context: Context) {
         get() = SubtitleEdgeStyle.fromName(prefs.getString(KEY_SUBTITLE_EDGE, null))
         set(value) = prefs.edit().putString(KEY_SUBTITLE_EDGE, value.name).apply()
 
-    var useStbNumbers: Boolean
-        get() = channelNumbering == ChannelNumbering.JIO_STB
-        set(value) {
-            channelNumbering = if (value) ChannelNumbering.JIO_STB else ChannelNumbering.JIO_ID
-        }
+    var onlyJioTvMode: Boolean
+        get() = prefs.getBoolean(KEY_ONLY_JIOTV_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_ONLY_JIOTV_MODE, value).apply()
 
-    var channelNumbering: ChannelNumbering
-        get() = ChannelNumbering.fromName(
-            prefs.getString(KEY_CHANNEL_NUMBERING, null),
-            legacyUseStb = prefs.getBoolean(KEY_USE_STB_NUMBERS, false)
-        )
-        set(value) {
-            prefs.edit()
-                .putString(KEY_CHANNEL_NUMBERING, value.name)
-                .putBoolean(KEY_USE_STB_NUMBERS, value == ChannelNumbering.JIO_STB)
-                .apply()
-        }
+    var jioTvPlusCatalogRefreshMs: Long
+        get() = prefs.getLong(KEY_JIOTVPLUS_REFRESH_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_JIOTVPLUS_REFRESH_MS, value).apply()
 
     var cachedCategories: List<String>
         get() {
@@ -588,7 +577,7 @@ class SettingsStore(context: Context) {
             put("hiddenCategories", JSONArray(hiddenCategories.sorted()))
             put("categoryOrder", JSONArray(categoryOrder))
             put("noLanguageFilterMode", noLanguageFilterMode)
-            put("channelNumbering", channelNumbering.name)
+            put("onlyJioTvMode", onlyJioTvMode)
             put("bannerTimeoutSeconds", bannerTimeoutSeconds)
             put("accentColorHex", accentColorHex)
             put("bgOpacityPercent", bgOpacityPercent)
@@ -690,7 +679,7 @@ class SettingsStore(context: Context) {
         readStringSet("hiddenCategories")?.let { hiddenCategories = it; count++ }
         readStringList("categoryOrder")?.let { categoryOrder = it; count++ }
         if (root.has("noLanguageFilterMode")) { noLanguageFilterMode = root.optBoolean("noLanguageFilterMode"); count++ }
-        if (root.has("channelNumbering")) { channelNumbering = ChannelNumbering.fromName(root.optString("channelNumbering")); count++ }
+        if (root.has("onlyJioTvMode")) { onlyJioTvMode = root.optBoolean("onlyJioTvMode"); count++ }
         if (root.has("bannerTimeoutSeconds")) { bannerTimeoutSeconds = root.optInt("bannerTimeoutSeconds", 8).coerceIn(0, 60); count++ }
         if (root.has("accentColorHex")) { accentColorHex = root.optString("accentColorHex", "#0A84FF").ifBlank { "#0A84FF" }; count++ }
         if (root.has("bgOpacityPercent")) { bgOpacityPercent = root.optInt("bgOpacityPercent", 90).coerceIn(40, 100); count++ }
@@ -826,8 +815,8 @@ class SettingsStore(context: Context) {
         private const val KEY_SUBTITLE_COLOR = "subtitle_color"
         private const val KEY_SUBTITLE_BG = "subtitle_bg"
         private const val KEY_SUBTITLE_EDGE = "subtitle_edge"
-        private const val KEY_USE_STB_NUMBERS = "use_stb_numbers"
-        private const val KEY_CHANNEL_NUMBERING = "channel_numbering_mode"
+        private const val KEY_ONLY_JIOTV_MODE = "only_jiotv_mode"
+        private const val KEY_JIOTVPLUS_REFRESH_MS = "jiotvplus_refresh_ms"
         private const val KEY_CACHED_CATEGORIES = "cached_categories"
         private const val KEY_VISIBLE_BANNER_BUTTONS = "visible_banner_buttons"
         private const val KEY_BANNER_PREV_NEXT_MIGRATED = "banner_prev_next_migrated"
@@ -838,7 +827,8 @@ class SettingsStore(context: Context) {
         val ALL_LANGUAGES = listOf(
             "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada",
             "Bengali", "Marathi", "Gujarati", "Punjabi", "Odia",
-            "Bhojpuri", "Assamese", "Urdu", "Japanese", "Korean", "Others"
+            "Bhojpuri", "Assamese", "Urdu", "Chhattisgarhi", "Haryanvi",
+            "Nepali", "French", "Japanese", "Korean", "Others"
         )
         val DEFAULT_BANNER_BUTTON_ORDER = listOf("guide", "prev", "next", "audio", "captions", "numpad", "fav", "record", "info", "source", "quality", "pip")
         val CUSTOMIZABLE_BANNER_BUTTONS = listOf(

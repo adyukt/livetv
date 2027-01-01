@@ -93,11 +93,18 @@ class JioIntegrationTest {
             language = "Hindi"
         )
 
+        val catalog = JioTvPlusCatalog(
+            listOf(
+                JioTvPlusEntry(173, "173", "300001", "Aaj Tak", "Hindi", "News", isHd = false),
+                JioTvPlusEntry(999, "999", "300002", "Exclusive Jio", "Hindi", "Entertainment", isHd = false)
+            )
+        )
         val mergedInPlan = ChannelCatalogMerger.merge(
             cncChannels = listOf(cncAajTak),
             jioChannels = listOf(jioAajTak, jioOnly),
             isJioLoggedIn = true,
-            notInPlanIds = emptySet()
+            notInPlanIds = emptySet(),
+            jioTvPlusCatalog = catalog
         )
         val aaj = mergedInPlan.first { it.normalizedName == "aaj tak" }
         assertEquals(173, aaj.number)
@@ -110,7 +117,8 @@ class JioIntegrationTest {
             cncChannels = listOf(cncAajTak),
             jioChannels = listOf(jioAajTak, jioOnly),
             isJioLoggedIn = true,
-            notInPlanIds = setOf("173")
+            notInPlanIds = setOf("173"),
+            jioTvPlusCatalog = catalog
         )
         val aajSkipped = mergedNotInPlan.first { it.normalizedName == "aaj tak" }
         assertEquals(173, aajSkipped.number)
@@ -150,11 +158,15 @@ class JioIntegrationTest {
             isThirdParty = true
         )
 
+        val catalog = JioTvPlusCatalog(
+            listOf(JioTvPlusEntry(892, "892", "300892", "Sony Sports Ten 3 Hindi HD", "Hindi", "Sports", isHd = true))
+        )
         val merged = ChannelCatalogMerger.merge(
             cncChannels = listOf(cncSony),
             jioChannels = listOf(jioSony, zeeSony),
             isJioLoggedIn = true,
-            notInPlanIds = emptySet()
+            notInPlanIds = emptySet(),
+            jioTvPlusCatalog = catalog
         )
         assertEquals(1, merged.size)
         assertEquals(892, merged[0].number)
@@ -171,6 +183,13 @@ class JioIntegrationTest {
         val blocked = JioChannel(id = "30", name = "Blocked Ch", logoUrl = "", group = "News", channelNumber = 30, language = "Hindi")
         val zeeAlt = JioChannel(id = "20", name = "Paid HD", logoUrl = "", group = "Movies", channelNumber = 20, language = "Hindi", isThirdParty = true)
 
+        val catalog = JioTvPlusCatalog(
+            listOf(
+                JioTvPlusEntry(10, "10", "300010", "DD National", "Hindi", "Entertainment", isHd = false),
+                JioTvPlusEntry(20, "20", "300020", "Paid HD", "Hindi", "Movies", isHd = true),
+                JioTvPlusEntry(30, "30", "300030", "Blocked Ch", "Hindi", "News", isHd = false)
+            )
+        )
         // Auto-hide when JioTV + ZeeRepo ON and CNCVerse OFF:
         // - inPlan kept (JioTV)
         // - premium kept ONLY if ZeeRepo actually has a fresh stream for id 20
@@ -184,7 +203,8 @@ class JioIntegrationTest {
             cncEnabled = false,
             zeeEnabled = true,
             hideNotInPlan = false,
-            zeeFreshChecker = { id -> id == "20" }
+            zeeFreshChecker = { id -> id == "20" },
+            jioTvPlusCatalog = catalog
         )
         assertEquals(listOf(10, 20), mergedAutoFresh.map { it.number })
 
@@ -198,7 +218,8 @@ class JioIntegrationTest {
             cncEnabled = false,
             zeeEnabled = true,
             hideNotInPlan = false,
-            zeeFreshChecker = { false }
+            zeeFreshChecker = { false },
+            jioTvPlusCatalog = catalog
         )
         assertEquals(listOf(10), mergedAutoDead.map { it.number })
 
@@ -212,7 +233,8 @@ class JioIntegrationTest {
             cncEnabled = false,
             zeeEnabled = false,
             hideNotInPlan = true,
-            zeeFreshChecker = { false }
+            zeeFreshChecker = { false },
+            jioTvPlusCatalog = catalog
         )
         assertEquals(listOf(10), mergedNoZee.map { it.number })
         assertTrue(mergedNoZee.none { ch -> ch.sources.any { it.provider == ChannelCatalogMerger.PROVIDER_ZEE } })
@@ -361,29 +383,22 @@ class JioIntegrationTest {
             category = "News", languages = listOf("Hindi"), isHd = false, poster = "",
             sources = listOf(StreamSource("https://cnc.example", "cnc:aaj", "JioTvPlus", emptyList()))
         )
-        val mergedId = ChannelCatalogMerger.merge(
+        val catalog = JioTvPlusCatalog(
+            listOf(JioTvPlusEntry(508, "173", "300001", "Aaj Tak", "Hindi", "News", isHd = false))
+        )
+        val merged = ChannelCatalogMerger.merge(
             cncChannels = listOf(cncAaj),
             jioChannels = listOf(jioAaj),
             isJioLoggedIn = true,
             notInPlanIds = emptySet(),
             extraChannels = xiaomi,
-            useStbNumbers = false
+            jioTvPlusCatalog = catalog
         )
-        val aaj = mergedId.first { it.normalizedName == "aaj tak" }
-        assertEquals(173, aaj.number)
+        val aaj = merged.first { it.name == "Aaj Tak" }
+        assertEquals(508, aaj.number)
         assertEquals(listOf("JioTV", "JioTvPlus", "XiaomiTV+"), aaj.sources.map { it.provider })
-        val billiards = mergedId.first { it.name == "Billiards TV" }
-        assertTrue("Expected tidy 1..9999 number, got ${billiards.number}", billiards.number in 1..9999)
-
-        val mergedStb = ChannelCatalogMerger.merge(
-            cncChannels = listOf(cncAaj),
-            jioChannels = listOf(jioAaj),
-            isJioLoggedIn = true,
-            notInPlanIds = emptySet(),
-            extraChannels = xiaomi,
-            useStbNumbers = true
-        )
-        assertEquals(1001, mergedStb.first { it.normalizedName == "aaj tak" }.number)
+        val billiards = merged.first { it.name == "Billiards TV" }
+        assertTrue("Expected tidy 5101..9999 number, got ${billiards.number}", billiards.number in 5101..9999)
     }
 
     @Test
@@ -466,75 +481,58 @@ class JioIntegrationTest {
     }
 
     @Test
-    fun channelCatalogMerger_keeps_stable_numbers_when_sources_toggle() {
-        val mapFile = java.io.File.createTempFile("stable_nums_", ".json")
-        mapFile.delete()
-        try {
-            val jioAaj = JioChannel(
-                id = "173", name = "Aaj Tak", logoUrl = "", group = "News",
-                channelNumber = 173, stbNumber = 1001, language = "Hindi"
-            )
-            val samAnimax = Channel(
-                number = 0, name = "Animax", normalizedName = "sam:in:animax",
-                category = "Kids", languages = listOf("Japanese", "English"), isHd = false, poster = "",
-                sources = listOf(StreamSource("", "", SamsungTvPlusRepository.PROVIDER_SAMSUNG, emptyList(), jioChannelId = "sam:in:animax")),
-                isCustomPlaylist = true
-            )
-            val xiaomiAaj = Channel(
-                number = 0, name = "Aaj Tak India Geo", normalizedName = "xiaomi:aajtak",
-                category = "News", languages = listOf("Hindi"), isHd = false, poster = "",
-                sources = listOf(StreamSource("", "", FastM3uSourceRepository.PROVIDER_XIAOMI, emptyList())),
-                isCustomPlaylist = true
-            )
-            val xiaomiExtra = Channel(
-                number = 0, name = "Billiards TV", normalizedName = "xiaomi:billiards",
-                category = "Sports", languages = listOf("English"), isHd = false, poster = "",
-                sources = listOf(StreamSource("", "", FastM3uSourceRepository.PROVIDER_XIAOMI, emptyList())),
-                isCustomPlaylist = true
-            )
+    fun channelCatalogMerger_only_jiotv_mode_hides_non_jiotv_channels() {
+        val jioAaj = JioChannel(
+            id = "173", name = "Aaj Tak", logoUrl = "", group = "News",
+            channelNumber = 173, stbNumber = 1001, language = "Hindi"
+        )
+        val samAnimax = Channel(
+            number = 0, name = "Animax", normalizedName = "sam:in:animax",
+            category = "Kids", languages = listOf("Japanese", "English"), isHd = false, poster = "",
+            sources = listOf(StreamSource("", "", SamsungTvPlusRepository.PROVIDER_SAMSUNG, emptyList(), jioChannelId = "sam:in:animax")),
+            isCustomPlaylist = true
+        )
+        val xiaomiAaj = Channel(
+            number = 0, name = "Aaj Tak India Geo", normalizedName = "xiaomi:aajtak",
+            category = "News", languages = listOf("Hindi"), isHd = false, poster = "",
+            sources = listOf(StreamSource("", "", FastM3uSourceRepository.PROVIDER_XIAOMI, emptyList())),
+            isCustomPlaylist = true
+        )
+        val xiaomiExtra = Channel(
+            number = 0, name = "Billiards TV", normalizedName = "xiaomi:billiards",
+            category = "Sports", languages = listOf("English"), isHd = false, poster = "",
+            sources = listOf(StreamSource("", "", FastM3uSourceRepository.PROVIDER_XIAOMI, emptyList())),
+            isCustomPlaylist = true
+        )
+        val catalog = JioTvPlusCatalog(
+            listOf(JioTvPlusEntry(508, "173", "300001", "Aaj Tak", "Hindi", "News", isHd = false))
+        )
 
-            // Round 1: All sources active
-            val full = ChannelCatalogMerger.merge(
-                cncChannels = emptyList(),
-                jioChannels = listOf(jioAaj),
-                isJioLoggedIn = true,
-                notInPlanIds = emptySet(),
-                extraChannels = listOf(samAnimax, xiaomiAaj, xiaomiExtra),
-                numberMapFile = mapFile
-            )
-            val aajFullNum = full.first { it.name == "Aaj Tak" }.number
-            val animaxFullNum = full.first { it.name == "Animax" }.number
-            val billiardsFullNum = full.first { it.name == "Billiards TV" }.number
-            assertEquals(173, aajFullNum)
+        val full = ChannelCatalogMerger.merge(
+            cncChannels = emptyList(),
+            jioChannels = listOf(jioAaj),
+            isJioLoggedIn = true,
+            notInPlanIds = emptySet(),
+            extraChannels = listOf(samAnimax, xiaomiAaj, xiaomiExtra),
+            jioTvPlusCatalog = catalog,
+            onlyJioTvMode = false
+        )
+        assertEquals(508, full.first { it.name == "Aaj Tak" }.number)
+        assertTrue(full.any { it.name == "Animax" })
+        assertTrue(full.any { it.name == "Billiards TV" })
 
-            // Round 2: Disable JioTV and Samsung — Billiards TV & Xiaomi Aaj Tak keep exact same numbers!
-            val partial = ChannelCatalogMerger.merge(
-                cncChannels = emptyList(),
-                jioChannels = emptyList(),
-                isJioLoggedIn = false,
-                notInPlanIds = emptySet(),
-                jioEnabled = false,
-                extraChannels = listOf(xiaomiAaj, xiaomiExtra),
-                numberMapFile = mapFile
-            )
-            assertEquals(aajFullNum, partial.first { it.name.startsWith("Aaj Tak") }.number)
-            assertEquals(billiardsFullNum, partial.first { it.name == "Billiards TV" }.number)
-
-            // Round 3: Re-enable Samsung — Animax keeps exact same number and doesn't collide!
-            val withSam = ChannelCatalogMerger.merge(
-                cncChannels = emptyList(),
-                jioChannels = emptyList(),
-                isJioLoggedIn = false,
-                notInPlanIds = emptySet(),
-                jioEnabled = false,
-                extraChannels = listOf(samAnimax, xiaomiExtra),
-                numberMapFile = mapFile
-            )
-            assertEquals(animaxFullNum, withSam.first { it.name == "Animax" }.number)
-            assertEquals(billiardsFullNum, withSam.first { it.name == "Billiards TV" }.number)
-        } finally {
-            mapFile.delete()
-        }
+        val onlyJio = ChannelCatalogMerger.merge(
+            cncChannels = emptyList(),
+            jioChannels = listOf(jioAaj),
+            isJioLoggedIn = true,
+            notInPlanIds = emptySet(),
+            extraChannels = listOf(samAnimax, xiaomiAaj, xiaomiExtra),
+            jioTvPlusCatalog = catalog,
+            onlyJioTvMode = true
+        )
+        assertEquals(listOf("Aaj Tak"), onlyJio.map { it.name })
+        assertEquals(508, onlyJio.first().number)
+        assertEquals(2, onlyJio.first().sources.size)
     }
 
     @Test
